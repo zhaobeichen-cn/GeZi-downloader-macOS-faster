@@ -65,14 +65,18 @@ public struct MainView: View {
                 }
             }
 
-            // Floating Dynamic Island Toast
-            if let toast = appState.toast {
+            // Floating Dynamic Island
+            if let island = appState.island {
                 VStack {
-                    ToastIslandView(toast: toast)
-                        .padding(.top, 14)
+                    DynamicIslandView(
+                        island: island,
+                        onHoverChanged: { appState.setIslandHovered($0) },
+                        onRevealUpdate: { PlayerLocator.revealInFinder($0) },
+                        onDismiss: { appState.dismissIsland() }
+                    )
+                    .padding(.top, 14)
                     Spacer()
                 }
-                .allowsHitTesting(false)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
@@ -98,11 +102,31 @@ public struct MainView: View {
                     .allowsHitTesting(false)
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.toast?.id)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: appState.island?.id)
         .animation(.easeOut(duration: 0.2), value: appState.showHistoryDrawer)
         .animation(.easeOut(duration: 0.2), value: appState.showFavoritesDrawer)
+        .onChange(of: scheme) { _, _ in
+            appState.syncFloatingAppearances()
+        }
         .onDrop(of: [.fileURL, .image, .plainText, .url], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
+        }
+        .sheet(item: $appState.renewalWebLoginRequest) { req in
+            WebLoginSheet(
+                kind: req.pan,
+                clearSessionOnStart: false,
+                profileUUID: req.profileUUID,
+                existingAliyunDeviceId: appState.settings.aliyunDeviceId,
+                existingAliyunPrivateKey: appState.settings.aliyunDevicePrivateKey,
+                expectedAliyunUserId: req.expectedUserId,
+                titleSuffix: "账号续期",
+                onCaptured: { cred in
+                    Task { await appState.applyCredential(cred, for: req.pan, aliyunProfileUUID: req.profileUUID) }
+                },
+                onLog: { msg in
+                    appState.appendLog(msg)
+                }
+            )
         }
         .sheet(isPresented: $appState.showPendingSheet) {
             PendingResumeSheet()

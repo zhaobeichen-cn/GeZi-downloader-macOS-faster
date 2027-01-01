@@ -40,15 +40,17 @@ public enum UcConstants {
 }
 
 /// UC Cloud Drive provider (`pc-api.uc.cn`, `pr=UCBrowser`, `POST /1/clouddrive/share/sharepage/v2/detail`).
-public final class UcDriveClient: PanProvider {
+public final class UcDriveClient: PanProvider, PanLegacyTempCleaner {
     private let apiBase: String
     private let accountInfoUrl: String
     private let session: URLSession
     private let stateLock = NSLock()
     private var cookies: [String: String]
     private var _accountName: String = ""
+    private var _accountId: String = ""
     private var _avatarUrl: String = ""
     private var _lastError: String = ""
+    private var _loginState: PanLoginState = .unknown
     private var csrfToken: String = ""
 
     public init(cookie: String = "", apiBase: String? = nil, accountInfoUrl: String? = nil) {
@@ -92,6 +94,20 @@ public final class UcDriveClient: PanProvider {
         return _accountName
     }
 
+    public var accountId: String {
+        stateLock.lock()
+        let explicit = _accountId
+        let ck = CookieText.join(cookies)
+        stateLock.unlock()
+        return explicit.isEmpty ? AccountIdentity.accountIdFrom(ck) : explicit
+    }
+
+    public var loginState: PanLoginState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _loginState
+    }
+
     public var avatarUrl: String {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -117,24 +133,38 @@ public final class UcDriveClient: PanProvider {
     public func validateCookie(_ cookie: String) async -> (ok: Bool, nick: String, error: String) {
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            stateLock.withLock {
+                _loginState = .expired
+                _lastError = "Cookie 为空。"
+            }
             return (false, "", "Cookie 为空。")
         }
         guard Self.looksLikeCompleteUcCookie(trimmed) else {
-            return (false, "", "Cookie 不完整：需要同时包含非空的 __pus 与 __puus。")
+            let err = "Cookie 不完整：需要同时包含非空的 __pus 与 __puus。"
+            stateLock.withLock {
+                _loginState = .expired
+                _lastError = err
+            }
+            return (false, "", err)
         }
 
+        // Cookie-only parity: both __pus and __puus present => valid; network only enriches nick/avatar/accountId.
         var nick = ""
         var avatar = ""
+        var aid = ""
         if let info = await tryFetchAccountInfo(cookie: trimmed) {
             nick = info.nick
             avatar = info.avatar
+            aid = info.accountId
         }
         if nick.isEmpty { nick = "UC网盘用户" }
 
         stateLock.withLock {
             _accountName = nick
-            _avatarUrl = avatar
+            if !avatar.isEmpty { _avatarUrl = avatar }
+            if !aid.isEmpty { _accountId = aid }
             _lastError = ""
+            _loginState = .valid
         }
         return (true, nick, "")
     }
@@ -147,7 +177,7 @@ public final class UcDriveClient: PanProvider {
         return (res.ok, res.nick)
     }
 
-    private func tryFetchAccountInfo(cookie: String) async -> (nick: String, avatar: String)? {
+    private func tryFetchAccountInfo(cookie: String) async -> (nick: String, avatar: String, accountId: String)? {
         guard let url = URL(string: accountInfoUrl) else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 15)
         req.httpMethod = "GET"
@@ -164,8 +194,13 @@ public final class UcDriveClient: PanProvider {
             let root = PanJson.deserialize(text)
             guard let d = PanJson.asDict(PanJson.get(root, "data")), !d.isEmpty else { return nil }
             let nick = PanJson.asString(d["nickname"]) ?? PanJson.asString(d["nick_name"]) ?? PanJson.asString(d["name"]) ?? ""
-            let avatar = PanJson.asString(d["avatarUri"]) ?? PanJson.asString(d["avatar_uri"]) ?? PanJson.asString(d["avatar"]) ?? ""
-            return (nick, avatar)
+            let avatar = PanJson.asString(d["avatarUri"]) ?? PanJson.asString(d["avatar_uri"]) ?? PanJson.asString(d["avatar"]) ?? PanJson.asString(d["avatar_url"]) ?? ""
+            let aid = PanJson.asStringOrNumber(d["id"])
+                ?? PanJson.asStringOrNumber(d["account_id"])
+                ?? PanJson.asStringOrNumber(d["uid"])
+                ?? PanJson.asStringOrNumber(d["user_id"])
+                ?? ""
+            return (nick, avatar, aid)
         } catch {
             return nil
         }
@@ -236,25 +271,20 @@ public final class UcDriveClient: PanProvider {
 
     public func probeShare(shareRef: PanShareRef) async -> ShareProbeResult {
         guard !shareRef.shareId.isEmpty else {
-            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空")
+            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空", reasonKind: .temporarilyUnavailable)
         }
         do {
             let stoken = try await getStoken(shareId: shareRef.shareId, passcode: shareRef.passcode)
             if stoken.isEmpty {
-                return ShareProbeResult(status: .invalid, reason: "链接已失效，或提取码不对")
+                return ShareProbeResult(
+                    status: .unknown,
+                    reason: "UC 网盘暂时判断不了（换不到分享凭证），过会儿再试",
+                    reasonKind: .temporarilyUnavailable
+                )
             }
-            return ShareProbeResult(status: .alive)
-        } catch let err as PanApiError {
-            let msg = err.message
-            if msg.contains("提取码") || msg.contains("密码") || msg.lowercased().contains("passcode") {
-                return ShareProbeResult(status: .invalid, reason: "提取码不对")
-            }
-            if msg.contains("失效") || msg.contains("不存在") || msg.lowercased().contains("invalid") || err.code != nil {
-                return ShareProbeResult(status: .invalid, reason: "链接已失效")
-            }
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeResult(status: .alive, reason: "", reasonKind: .none)
         } catch {
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeClassifier.from(error: error)
         }
     }
 
@@ -345,6 +375,16 @@ public final class UcDriveClient: PanProvider {
         try await delegate.deleteFiles(ids: ids)
     }
 
+    public func cleanupTransferFolder() async throws -> Int {
+        let delegate = QuarkClient(cookie: cookieString, kind: .uc, apiBase: apiBase)
+        return try await delegate.cleanupTransferFolder()
+    }
+
+    public func purgeLegacyTempFolders() async -> Int {
+        let delegate = QuarkClient(cookie: cookieString, kind: .uc, apiBase: apiBase)
+        return await delegate.purgeLegacyTempFolders()
+    }
+
     // MARK: - HTTP Core
 
     private func ensureCsrf() -> String {
@@ -398,12 +438,25 @@ public final class UcDriveClient: PanProvider {
             throw PanApiError("无效 HTTP 响应")
         }
 
-        // Merge non-empty Set-Cookies
+        // Merge non-empty Set-Cookies and notify global cookie rotation sink when mutated
         let extracted = ResponseCookieExtractor.extract(from: http, url: fullUrl)
-        stateLock.withLock {
-            for (k, v) in extracted where !k.isEmpty && !v.isEmpty {
-                cookies[k] = v
-                if k.lowercased() == UcConstants.csrfCookieName { csrfToken = v }
+        if !extracted.isEmpty {
+            let (oldCk, newCk, changed): (String, String, Bool) = stateLock.withLock {
+                let before = CookieText.join(cookies)
+                var mutated = false
+                for (k, v) in extracted where !k.isEmpty && !v.isEmpty {
+                    if cookies[k] != v {
+                        cookies[k] = v
+                        mutated = true
+                    }
+                    if k.lowercased() == UcConstants.csrfCookieName { csrfToken = v }
+                }
+                if !mutated { return (before, before, false) }
+                let after = CookieText.join(cookies)
+                return (before, after, before != after)
+            }
+            if changed, let sink = QuarkClient.cookieRotatedSink {
+                sink(.uc, oldCk, newCk)
             }
         }
 
@@ -432,6 +485,14 @@ public final class UcDriveClient: PanProvider {
             return d
         }
         let msg = PanJson.asString(d["message"]) ?? PanJson.asString(d["msg"]) ?? ""
+        if code == 41008
+            || msg.contains("提取码")
+            || ShareProbeClassifier.looksPasscodeWrong(msg)
+            || ShareProbeClassifier.looksPasscodeRequired(msg) {
+            let isWrong = ShareProbeClassifier.looksPasscodeWrong(msg)
+            let errMsg = msg.isEmpty ? (isWrong ? "提取码错误" : "该分享需要提取码") : msg
+            throw PasscodeRequiredError(errMsg, isWrongPasscode: isWrong)
+        }
         throw PanApiError("\(what)失败（code=\(code)）：\(msg)", code: "\(code)")
     }
 
@@ -457,14 +518,17 @@ public final class UcDriveClient: PanProvider {
     }
 
     private func normalizeDownload(_ it: Any) -> DownloadLink {
-        DownloadLink(
-            fid: PanJson.asString(PanJson.get(it, "fid")) ?? "",
-            downloadUrl: PanJson.asString(PanJson.get(it, "download_url")) ?? "",
-            name: PanJson.asString(PanJson.get(it, "file_name")) ?? "",
+        let url = PanJson.asString(PanJson.get(it, "download_url"))
+            ?? PanJson.asString(PanJson.get(it, "url")) ?? ""
+        return DownloadLink(
+            fid: PanJson.asString(PanJson.get(it, "fid")) ?? PanJson.asString(PanJson.get(it, "file_id")) ?? "",
+            downloadUrl: url,
+            name: PanJson.asString(PanJson.get(it, "file_name")) ?? PanJson.asString(PanJson.get(it, "name")) ?? "",
             size: PanJson.asInt64(PanJson.get(it, "size")),
             md5: PanJson.asString(PanJson.get(it, "md5")),
             sha1: PanJson.asString(PanJson.get(it, "sha1")),
-            sha256: PanJson.asString(PanJson.get(it, "sha256"))
+            sha256: PanJson.asString(PanJson.get(it, "sha256")),
+            urlExpiresUnix: LinkQuality.expiresUnix(url)
         )
     }
 

@@ -107,10 +107,7 @@ public struct DownloadView: View {
     private func modeTab(title: String, icon: String, mode: BrowseMode, p: GeZiPalette) -> some View {
         let active = (appState.browseMode == mode)
         return Button {
-            appState.browseMode = mode
-            if mode == .myDrive {
-                Task { await appState.loadMyDrive(pan: appState.browsePan, parentId: "0") }
-            }
+            appState.switchBrowseMode(mode)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: icon)
@@ -197,7 +194,7 @@ public struct DownloadView: View {
                     let active = (appState.browsePan == kind)
                     let loggedIn = appState.accountStatus[kind]?.isLoggedIn == true
                     Button {
-                        Task { await appState.loadMyDrive(pan: kind, parentId: "0") }
+                        Task { await appState.switchMyDrivePan(kind, resetIfSame: true) }
                     } label: {
                         HStack(spacing: 6) {
                             Circle()
@@ -219,7 +216,7 @@ public struct DownloadView: View {
 
                 Button {
                     let cur = appState.breadcrumbs.last?.id ?? "0"
-                    Task { await appState.loadMyDrive(pan: appState.browsePan, parentId: cur, forceRefresh: true) }
+                    Task { await appState.loadMyDrive(pan: appState.browsePan, parentId: cur, forceRefresh: true, preserveBreadcrumbs: true) }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                 }

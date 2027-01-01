@@ -34,6 +34,35 @@ public enum CloseBehavior: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// Manual disk media override (Auto / SSD / HDD).
+public enum DiskMediaOverride: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case auto = 0
+    case ssd = 1
+    case hdd = 2
+
+    public var id: Int { rawValue }
+
+    public static func normalize(_ raw: Int) -> DiskMediaOverride {
+        DiskMediaOverride(rawValue: raw) ?? .auto
+    }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动检测"
+        case .ssd: return "固态硬盘 (SSD)"
+        case .hdd: return "机械硬盘 (HDD)"
+        }
+    }
+
+    public var forcedDiskKind: DiskMediaKind? {
+        switch self {
+        case .auto: return nil
+        case .ssd: return .ssd
+        case .hdd: return .hdd
+        }
+    }
+}
+
 /// Application data directory (`~/Library/Application Support/GeZi`).
 public enum AppStorageDir {
     public static var root: URL {
@@ -52,15 +81,30 @@ public enum AppStorageDir {
 }
 
 /// User settings persisted atomically as JSON with all credentials encrypted via `SecretProtector`.
+/// Uses explicit `decodeIfPresent` backward-compatible decoding so v2.4.4 `settings.json` upgrades seamlessly
+/// without losing existing logins or preferences.
 public struct AppSettings: Codable, Equatable {
+    public static let currentConfigVersion = 1
+
+    public var configVersion: Int = AppSettings.currentConfigVersion
     public var speedTierRaw: Int = SpeedTier.standard.rawValue
     public var threadsQuark: Int = 512
     public var threadsUc: Int = 256
     public var threadsAliyun: Int = 64
-    public var threadsXunlei: Int = 16
+    public var threadsXunlei: Int = 8
     public var concurrentTasks: Int = 3
-    public var hddMaxConcurrency: Int = 128
+    public var hddMaxConcurrency: Int = DiskConnBudget.defaultHddCap
     public var useSystemProxy: Bool = false
+
+    // v2.5.1 engine & protocol settings
+    public var protocolQuark: Int = PanProtocolMode.auto.rawValue
+    public var protocolUc: Int = PanProtocolMode.auto.rawValue
+    public var protocolAliyun: Int = PanProtocolMode.auto.rawValue
+    public var protocolXunlei: Int = PanProtocolMode.auto.rawValue
+    public var diskMediaOverrideRaw: Int = DiskMediaOverride.auto.rawValue
+    public var maxTotalSpeedKBps: Int = 0
+    public var memoryBufferMB: Int = 0
+    public var logVerbose: Bool = false
 
     public var downloadDir: String = AppStorageDir.defaultDownloadDir
     public var autoCleanTransfer: Bool = true
@@ -86,14 +130,91 @@ public struct AppSettings: Codable, Equatable {
     public var aliyunAccessToken: String = ""
     public var aliyunDeviceId: String = ""
     public var aliyunDevicePrivateKey: String = ""
+    public var aliyunUserId: String = ""
+    public var aliyunAccountProfiles: [String: String] = [:]
+    public var aliyunRenewFailedTicks: Int64 = 0
+
     public var xunleiPanToken: String = ""
     public var xunleiRefreshToken: String = ""
     public var xunleiWebRefreshToken: String = ""
     public var xunleiWebSub: String = ""
+    public var xunleiDeviceId: String = ""
     public var xunleiWebDeviceId: String = ""
     public var xunleiCaptchaToken: String = ""
+    public var xunleiRenewFailedTicks: Int64 = 0
+    public var xunleiRefreshFailStreak: Int = 0
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        configVersion = try c.decodeIfPresent(Int.self, forKey: .configVersion) ?? 0
+        speedTierRaw = try c.decodeIfPresent(Int.self, forKey: .speedTierRaw) ?? SpeedTier.standard.rawValue
+        threadsQuark = try c.decodeIfPresent(Int.self, forKey: .threadsQuark) ?? 512
+        threadsUc = try c.decodeIfPresent(Int.self, forKey: .threadsUc) ?? 256
+        threadsAliyun = try c.decodeIfPresent(Int.self, forKey: .threadsAliyun) ?? 64
+        threadsXunlei = try c.decodeIfPresent(Int.self, forKey: .threadsXunlei) ?? 8
+        concurrentTasks = try c.decodeIfPresent(Int.self, forKey: .concurrentTasks) ?? 3
+        hddMaxConcurrency = try c.decodeIfPresent(Int.self, forKey: .hddMaxConcurrency) ?? DiskConnBudget.defaultHddCap
+        useSystemProxy = try c.decodeIfPresent(Bool.self, forKey: .useSystemProxy) ?? false
+
+        protocolQuark = try c.decodeIfPresent(Int.self, forKey: .protocolQuark) ?? PanProtocolMode.auto.rawValue
+        protocolUc = try c.decodeIfPresent(Int.self, forKey: .protocolUc) ?? PanProtocolMode.auto.rawValue
+        protocolAliyun = try c.decodeIfPresent(Int.self, forKey: .protocolAliyun) ?? PanProtocolMode.auto.rawValue
+        protocolXunlei = try c.decodeIfPresent(Int.self, forKey: .protocolXunlei) ?? PanProtocolMode.auto.rawValue
+        diskMediaOverrideRaw = try c.decodeIfPresent(Int.self, forKey: .diskMediaOverrideRaw) ?? DiskMediaOverride.auto.rawValue
+        maxTotalSpeedKBps = try c.decodeIfPresent(Int.self, forKey: .maxTotalSpeedKBps) ?? 0
+        memoryBufferMB = try c.decodeIfPresent(Int.self, forKey: .memoryBufferMB) ?? 0
+        logVerbose = try c.decodeIfPresent(Bool.self, forKey: .logVerbose) ?? false
+
+        downloadDir = try c.decodeIfPresent(String.self, forKey: .downloadDir) ?? AppStorageDir.defaultDownloadDir
+        autoCleanTransfer = try c.decodeIfPresent(Bool.self, forKey: .autoCleanTransfer) ?? true
+        strictVerify = try c.decodeIfPresent(Bool.self, forKey: .strictVerify) ?? false
+
+        closeBehavior = try c.decodeIfPresent(CloseBehavior.self, forKey: .closeBehavior) ?? .minimizeToTray
+        clipboardMonitor = try c.decodeIfPresent(Bool.self, forKey: .clipboardMonitor) ?? true
+        preventSleepWhileDownloading = try c.decodeIfPresent(Bool.self, forKey: .preventSleepWhileDownloading) ?? true
+        themeMode = try c.decodeIfPresent(ThemeMode.self, forKey: .themeMode) ?? .system
+        customPlayerPath = try c.decodeIfPresent(String.self, forKey: .customPlayerPath) ?? ""
+
+        lastBrowsePanRaw = try c.decodeIfPresent(Int.self, forKey: .lastBrowsePanRaw) ?? PanKind.quark.rawValue
+
+        lastUpdateCheckAt = try c.decodeIfPresent(Date.self, forKey: .lastUpdateCheckAt)
+        cachedLatestTag = try c.decodeIfPresent(String.self, forKey: .cachedLatestTag) ?? ""
+        ignoredVersionTag = try c.decodeIfPresent(String.self, forKey: .ignoredVersionTag) ?? ""
+
+        quarkCookie = try c.decodeIfPresent(String.self, forKey: .quarkCookie) ?? ""
+        ucCookie = try c.decodeIfPresent(String.self, forKey: .ucCookie) ?? ""
+        aliyunRefreshToken = try c.decodeIfPresent(String.self, forKey: .aliyunRefreshToken) ?? ""
+        aliyunAccessToken = try c.decodeIfPresent(String.self, forKey: .aliyunAccessToken) ?? ""
+        aliyunDeviceId = try c.decodeIfPresent(String.self, forKey: .aliyunDeviceId) ?? ""
+        aliyunDevicePrivateKey = try c.decodeIfPresent(String.self, forKey: .aliyunDevicePrivateKey) ?? ""
+        aliyunUserId = try c.decodeIfPresent(String.self, forKey: .aliyunUserId) ?? ""
+        aliyunAccountProfiles = try c.decodeIfPresent([String: String].self, forKey: .aliyunAccountProfiles) ?? [:]
+        aliyunRenewFailedTicks = try c.decodeIfPresent(Int64.self, forKey: .aliyunRenewFailedTicks) ?? 0
+
+        xunleiPanToken = try c.decodeIfPresent(String.self, forKey: .xunleiPanToken) ?? ""
+        xunleiRefreshToken = try c.decodeIfPresent(String.self, forKey: .xunleiRefreshToken) ?? ""
+        xunleiWebRefreshToken = try c.decodeIfPresent(String.self, forKey: .xunleiWebRefreshToken) ?? ""
+        xunleiWebSub = try c.decodeIfPresent(String.self, forKey: .xunleiWebSub) ?? ""
+        xunleiDeviceId = try c.decodeIfPresent(String.self, forKey: .xunleiDeviceId) ?? ""
+        xunleiWebDeviceId = try c.decodeIfPresent(String.self, forKey: .xunleiWebDeviceId) ?? ""
+        xunleiCaptchaToken = try c.decodeIfPresent(String.self, forKey: .xunleiCaptchaToken) ?? ""
+        xunleiRenewFailedTicks = try c.decodeIfPresent(Int64.self, forKey: .xunleiRenewFailedTicks) ?? 0
+        xunleiRefreshFailStreak = try c.decodeIfPresent(Int.self, forKey: .xunleiRefreshFailStreak) ?? 0
+
+        // One-time migration from v2.4.4 defaults (configVersion == 0)
+        if configVersion < 1 {
+            if threadsXunlei == 16 { threadsXunlei = 8 }
+            if hddMaxConcurrency == 128 { hddMaxConcurrency = DiskConnBudget.defaultHddCap }
+            let cap = SpeedTier.normalize(speedTierRaw).ceiling
+            threadsQuark = min(threadsQuark, cap)
+            threadsUc = min(threadsUc, cap)
+            threadsAliyun = min(threadsAliyun, cap)
+            threadsXunlei = min(threadsXunlei, cap)
+            configVersion = Self.currentConfigVersion
+        }
+    }
 
     public var speedTier: SpeedTier {
         get { SpeedTier.normalize(speedTierRaw) }
@@ -104,6 +225,38 @@ public struct AppSettings: Codable, Equatable {
             threadsAliyun = newValue.clamp(threadsAliyun)
             threadsXunlei = newValue.clamp(threadsXunlei)
         }
+    }
+
+    public var diskMediaOverride: DiskMediaOverride {
+        get { DiskMediaOverride.normalize(diskMediaOverrideRaw) }
+        set { diskMediaOverrideRaw = newValue.rawValue }
+    }
+
+    public func protocolMode(for kind: PanKind) -> PanProtocolMode {
+        switch kind {
+        case .quark: return PanProtocolMode.normalize(protocolQuark)
+        case .uc: return PanProtocolMode.normalize(protocolUc)
+        case .aliyun: return PanProtocolMode.normalize(protocolAliyun)
+        case .xunlei: return PanProtocolMode.normalize(protocolXunlei)
+        }
+    }
+
+    public mutating func setProtocolMode(_ mode: PanProtocolMode, for kind: PanKind) {
+        switch kind {
+        case .quark: protocolQuark = mode.rawValue
+        case .uc: protocolUc = mode.rawValue
+        case .aliyun: protocolAliyun = mode.rawValue
+        case .xunlei: protocolXunlei = mode.rawValue
+        }
+    }
+
+    public var allProtocolModes: [PanKind: PanProtocolMode] {
+        [
+            .quark: protocolMode(for: .quark),
+            .uc: protocolMode(for: .uc),
+            .aliyun: protocolMode(for: .aliyun),
+            .xunlei: protocolMode(for: .xunlei),
+        ]
     }
 
     public func threads(for kind: PanKind) -> Int {
@@ -139,13 +292,21 @@ public struct AppSettings: Codable, Equatable {
     public func accountFingerprint(for kind: PanKind) -> String {
         switch kind {
         case .quark:
-            return PathUtil.stableFingerprint(panKind: .quark, accountIdOrDevice: CookieText.value(named: "__pus", in: quarkCookie) ?? String(quarkCookie.prefix(24)))
+            return AccountIdentity.fingerprint(credential: quarkCookie)
         case .uc:
-            return PathUtil.stableFingerprint(panKind: .uc, accountIdOrDevice: CookieText.value(named: "__pus", in: ucCookie) ?? String(ucCookie.prefix(24)))
+            return AccountIdentity.fingerprint(credential: ucCookie)
         case .aliyun:
-            return PathUtil.stableFingerprint(panKind: .aliyun, accountIdOrDevice: aliyunDeviceId.isEmpty ? String(aliyunRefreshToken.prefix(24)) : aliyunDeviceId)
+            let cred = aliyunRefreshToken.isEmpty ? aliyunAccessToken : aliyunRefreshToken
+            return AccountIdentity.fingerprint(
+                credential: aliyunDeviceId.isEmpty ? cred : "device_id=\(aliyunDeviceId); \(cred)",
+                accountId: aliyunUserId.isEmpty ? nil : aliyunUserId
+            )
         case .xunlei:
-            return PathUtil.stableFingerprint(panKind: .xunlei, accountIdOrDevice: xunleiWebSub.isEmpty ? xunleiWebDeviceId : xunleiWebSub)
+            let rec = "xlrec:\(xunleiPanToken)|\(xunleiWebRefreshToken)|\(xunleiWebSub)|\(xunleiWebDeviceId)|\(xunleiCaptchaToken)|\(xunleiRefreshToken)"
+            return AccountIdentity.fingerprint(
+                credential: rec,
+                accountId: xunleiWebSub.isEmpty ? nil : xunleiWebSub
+            )
         }
     }
 
@@ -187,55 +348,160 @@ public struct AppSettings: Codable, Equatable {
     }
 }
 
-/// Multi-account profile isolated per `PanKind`.
+/// Multi-account profile isolated per `PanKind`, keyed by real `accountId` / `AccountIdentity`.
 public struct AccountProfile: Codable, Identifiable, Equatable {
     public var id: UUID = UUID()
     public var panKind: PanKind
+    public var accountId: String = ""
     public var nickname: String
+    public var remark: String = ""
     public var avatarUrl: String = ""
     public var credential: String
-    public var extraToken: String = ""       // e.g. Aliyun accessToken or Xunlei refreshToken
+    public var extraToken: String = ""       // e.g. Aliyun accessToken or Xunlei web/app refreshToken
     public var deviceId: String = ""
     public var devicePrivateKey: String = ""
+    public var isPrimary: Bool = false
+    public var healthState: AccountHealthState = .active
     public var savedAt: Date = Date()
 
     public init(
+        id: UUID = UUID(),
         panKind: PanKind,
+        accountId: String = "",
         nickname: String,
+        remark: String = "",
         avatarUrl: String = "",
         credential: String,
         extraToken: String = "",
         deviceId: String = "",
-        devicePrivateKey: String = ""
+        devicePrivateKey: String = "",
+        isPrimary: Bool = false,
+        healthState: AccountHealthState = .active,
+        savedAt: Date = Date()
     ) {
+        self.id = id
         self.panKind = panKind
+        self.accountId = accountId
         self.nickname = nickname
+        self.remark = remark
         self.avatarUrl = avatarUrl
         self.credential = credential
         self.extraToken = extraToken
         self.deviceId = deviceId
         self.devicePrivateKey = devicePrivateKey
+        self.isPrimary = isPrimary
+        self.healthState = healthState
+        self.savedAt = savedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        panKind = try c.decode(PanKind.self, forKey: .panKind)
+        accountId = try c.decodeIfPresent(String.self, forKey: .accountId) ?? ""
+        nickname = try c.decodeIfPresent(String.self, forKey: .nickname) ?? "\(panKind.displayName)用户"
+        remark = try c.decodeIfPresent(String.self, forKey: .remark) ?? ""
+        avatarUrl = try c.decodeIfPresent(String.self, forKey: .avatarUrl) ?? ""
+        credential = try c.decodeIfPresent(String.self, forKey: .credential) ?? ""
+        extraToken = try c.decodeIfPresent(String.self, forKey: .extraToken) ?? ""
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+        devicePrivateKey = try c.decodeIfPresent(String.self, forKey: .devicePrivateKey) ?? ""
+        isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        healthState = try c.decodeIfPresent(AccountHealthState.self, forKey: .healthState) ?? .active
+        savedAt = try c.decodeIfPresent(Date.self, forKey: .savedAt) ?? Date()
+    }
+
+    public var identityFingerprint: String {
+        AccountIdentity.fingerprint(credential: credential, accountId: accountId.isEmpty ? nil : accountId)
     }
 }
 
 public enum AccountStore {
     private static var fileURL: URL { AppStorageDir.root.appendingPathComponent("accounts.json") }
 
-    public static func load() -> [AccountProfile] {
+    public static func loadWithStatus() -> (profiles: [AccountProfile], loadedCleanly: Bool) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else {
+            return ([], false)
+        }
         guard let data = try? Data(contentsOf: fileURL),
               var list = try? JSONDecoder().decode([AccountProfile].self, from: data) else {
-            return []
+            return ([], false)
         }
         for i in list.indices {
             list[i].credential = SecretProtector.unprotect(list[i].credential)
             list[i].extraToken = SecretProtector.unprotect(list[i].extraToken)
             list[i].devicePrivateKey = SecretProtector.unprotect(list[i].devicePrivateKey)
+            if AccountIdentity.isAvatarFromOtherPan(kind: list[i].panKind, url: list[i].avatarUrl) {
+                list[i].avatarUrl = ""
+            }
+            if AccountIdentity.isNickFromOtherPan(kind: list[i].panKind, nick: list[i].nickname) {
+                list[i].nickname = "\(list[i].panKind.displayName)用户"
+            }
         }
-        return list
+        list = dedupeAll(list)
+        return (list, true)
+    }
+
+    public static func load() -> [AccountProfile] {
+        loadWithStatus().profiles
+    }
+
+    /// Merges duplicate profiles belonging to the same real cloud account (preserving remark & avatar)
+    /// and ensures each pan with accounts has exactly one primary entry.
+    public static func dedupeAll(_ input: [AccountProfile]) -> [AccountProfile] {
+        var result: [AccountProfile] = []
+        for kind in PanKind.allCases {
+            let group = input.filter { $0.panKind == kind }
+            var merged: [AccountProfile] = []
+            for item in group {
+                let fp = item.identityFingerprint
+                if let idx = merged.firstIndex(where: { existing in
+                    let efp = existing.identityFingerprint
+                    if AccountIdentity.isSameAccount(efp, fp) { return true }
+                    if !existing.accountId.isEmpty && existing.accountId == item.accountId { return true }
+                    if existing.accountId.isEmpty && item.accountId.isEmpty && !efp.isEmpty && efp == fp { return true }
+                    return false
+                }) {
+                    var winner = merged[idx]
+                    var loser = item
+                    // Winner priority: non-empty accountId > isPrimary > latest savedAt
+                    let itemWins =
+                        (winner.accountId.isEmpty && !item.accountId.isEmpty)
+                        || (winner.accountId.isEmpty == item.accountId.isEmpty && !winner.isPrimary && item.isPrimary)
+                        || (winner.accountId.isEmpty == item.accountId.isEmpty && winner.isPrimary == item.isPrimary && item.savedAt > winner.savedAt)
+                    if itemWins {
+                        swap(&winner, &loser)
+                    }
+                    if winner.remark.isEmpty && !loser.remark.isEmpty { winner.remark = loser.remark }
+                    if winner.avatarUrl.isEmpty && !loser.avatarUrl.isEmpty { winner.avatarUrl = loser.avatarUrl }
+                    if winner.accountId.isEmpty && !loser.accountId.isEmpty { winner.accountId = loser.accountId }
+                    if loser.isPrimary { winner.isPrimary = true }
+                    merged[idx] = winner
+                } else {
+                    merged.append(item)
+                }
+            }
+            if !merged.isEmpty {
+                let primaryCount = merged.filter(\.isPrimary).count
+                if primaryCount == 0 {
+                    if let bestIdx = merged.indices.max(by: { merged[$0].savedAt < merged[$1].savedAt }) {
+                        merged[bestIdx].isPrimary = true
+                    }
+                } else if primaryCount > 1 {
+                    var keptOne = false
+                    for i in merged.indices where merged[i].isPrimary {
+                        if !keptOne { keptOne = true } else { merged[i].isPrimary = false }
+                    }
+                }
+                result.append(contentsOf: merged.sorted { ($0.isPrimary ? 1 : 0, $0.savedAt) > ($1.isPrimary ? 1 : 0, $1.savedAt) })
+            }
+        }
+        return result
     }
 
     public static func save(_ list: [AccountProfile]) {
-        var enc = list
+        var enc = dedupeAll(list)
         for i in enc.indices {
             enc[i].credential = SecretProtector.protect(enc[i].credential)
             enc[i].extraToken = SecretProtector.protect(enc[i].extraToken)
@@ -247,18 +513,32 @@ public enum AccountStore {
     }
 }
 
-/// Parse history item with custom inline-editable name and cached validity probe.
+/// Parse history item with custom inline-editable name, cached validity probe, and dirty-data sanitization.
 public struct HistoryEntry: Codable, Identifiable, Equatable {
+    public static let currentValidityVersion = 2
+
     public var id: UUID = UUID()
     public var shareRef: PanShareRef
     public var title: String
     public var parsedAt: Date = Date()
     public var probeStatus: ShareProbeStatus = .unknown
     public var probeCheckedAt: Date? = nil
+    public var validityVersion: Int = HistoryEntry.currentValidityVersion
 
     public init(shareRef: PanShareRef, title: String) {
         self.shareRef = shareRef
         self.title = title
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        shareRef = try c.decode(PanShareRef.self, forKey: .shareRef)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? shareRef.shareId
+        parsedAt = try c.decodeIfPresent(Date.self, forKey: .parsedAt) ?? Date()
+        probeStatus = try c.decodeIfPresent(ShareProbeStatus.self, forKey: .probeStatus) ?? .unknown
+        probeCheckedAt = try c.decodeIfPresent(Date.self, forKey: .probeCheckedAt)
+        validityVersion = try c.decodeIfPresent(Int.self, forKey: .validityVersion) ?? 0
     }
 }
 
@@ -270,7 +550,32 @@ public enum HistoryStore {
               let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) else {
             return []
         }
-        return list
+        let cleaned = sanitize(list)
+        if cleaned != list {
+            save(cleaned)
+        }
+        return cleaned
+    }
+
+    public static func sanitize(_ list: [HistoryEntry]) -> [HistoryEntry] {
+        var seen = Set<String>()
+        var out: [HistoryEntry] = []
+        for var item in list {
+            item.shareRef = sanitizeShareRef(item.shareRef)
+            guard !item.shareRef.shareId.isEmpty else { continue }
+            if item.validityVersion < HistoryEntry.currentValidityVersion {
+                if item.probeStatus == .invalid {
+                    item.probeStatus = .unknown
+                    item.probeCheckedAt = nil
+                }
+                item.validityVersion = HistoryEntry.currentValidityVersion
+            }
+            let key = "\(item.shareRef.kind.rawValue)|\(item.shareRef.shareId)"
+            if seen.insert(key).inserted {
+                out.append(item)
+            }
+        }
+        return out
     }
 
     public static func save(_ list: [HistoryEntry]) {
@@ -282,6 +587,8 @@ public enum HistoryStore {
 
 /// Favorite share or single file item (up to 200 items, atomic persistence, inline rename, link validity).
 public struct FavoriteItem: Codable, Identifiable, Equatable {
+    public static let currentValidityVersion = 2
+
     public var id: UUID = UUID()
     public var title: String
     public var shareRef: PanShareRef
@@ -289,11 +596,24 @@ public struct FavoriteItem: Codable, Identifiable, Equatable {
     public var createdAt: Date = Date()
     public var probeStatus: ShareProbeStatus = .unknown
     public var probeCheckedAt: Date? = nil
+    public var validityVersion: Int = FavoriteItem.currentValidityVersion
 
     public init(title: String, shareRef: PanShareRef, targetEntry: PanFileEntry? = nil) {
         self.title = title
         self.shareRef = shareRef
         self.targetEntry = targetEntry
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        shareRef = try c.decode(PanShareRef.self, forKey: .shareRef)
+        targetEntry = try c.decodeIfPresent(PanFileEntry.self, forKey: .targetEntry)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        probeStatus = try c.decodeIfPresent(ShareProbeStatus.self, forKey: .probeStatus) ?? .unknown
+        probeCheckedAt = try c.decodeIfPresent(Date.self, forKey: .probeCheckedAt)
+        validityVersion = try c.decodeIfPresent(Int.self, forKey: .validityVersion) ?? 0
     }
 }
 
@@ -306,7 +626,35 @@ public enum FavoriteStore {
               let list = try? JSONDecoder().decode([FavoriteItem].self, from: data) else {
             return []
         }
-        return list
+        let cleaned = sanitize(list)
+        if cleaned != list {
+            save(cleaned)
+        }
+        return cleaned
+    }
+
+    public static func sanitize(_ list: [FavoriteItem]) -> [FavoriteItem] {
+        var seen = Set<String>()
+        var out: [FavoriteItem] = []
+        for var item in list {
+            item.shareRef = sanitizeShareRef(item.shareRef)
+            guard !item.shareRef.shareId.isEmpty else { continue }
+            if item.validityVersion < FavoriteItem.currentValidityVersion {
+                if item.probeStatus == .invalid {
+                    item.probeStatus = .unknown
+                    item.probeCheckedAt = nil
+                }
+                item.validityVersion = FavoriteItem.currentValidityVersion
+            }
+            let isFile = item.targetEntry != nil ? "1" : "0"
+            let relDir = item.targetEntry?.relativePath ?? ""
+            let name = item.targetEntry?.name ?? ""
+            let key = "\(item.shareRef.kind.rawValue)|\(item.shareRef.shareId)|\(isFile)|\(relDir)|\(name)"
+            if seen.insert(key).inserted {
+                out.append(item)
+            }
+        }
+        return out
     }
 
     public static func save(_ list: [FavoriteItem]) {
@@ -316,11 +664,25 @@ public enum FavoriteStore {
     }
 }
 
+private func sanitizeShareRef(_ ref: PanShareRef) -> PanShareRef {
+    var copy = ref
+    var sid = copy.shareId.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let httpRange = sid.range(of: "http", options: .caseInsensitive) {
+        sid = String(sid[..<httpRange.lowerBound])
+    }
+    if let ws = sid.firstIndex(where: { $0.isWhitespace }) {
+        sid = String(sid[..<ws])
+    }
+    copy.shareId = sid
+    return copy
+}
+
 /// Persisted unfinished download task for cross-session resume dialog & "未完成" badge.
 public struct PendingTaskRecord: Codable, Identifiable, Equatable {
     public var id: UUID = UUID()
     public var panKind: PanKind
     public var accountFingerprint: String
+    public var accountId: String = ""
     public var fileName: String
     public var destinationPath: String
     public var fileEntry: PanFileEntry
@@ -328,21 +690,36 @@ public struct PendingTaskRecord: Codable, Identifiable, Equatable {
     public var isTransferFree: Bool
     public var downloadedBytes: Int64
     public var totalBytes: Int64
+    public var taskGroupId: String = ""
+    public var taskGroupName: String = ""
+    public var resumeHint: String = ""
+    public var savedFid: String? = nil
+    public var linkSnapshot: String = ""
     public var savedAt: Date = Date()
 
     public init(
+        id: UUID = UUID(),
         panKind: PanKind,
         accountFingerprint: String,
+        accountId: String = "",
         fileName: String,
         destinationPath: String,
         fileEntry: PanFileEntry,
         shareRef: PanShareRef?,
         isTransferFree: Bool,
         downloadedBytes: Int64,
-        totalBytes: Int64
+        totalBytes: Int64,
+        taskGroupId: String = "",
+        taskGroupName: String = "",
+        resumeHint: String = "",
+        savedFid: String? = nil,
+        linkSnapshot: String = "",
+        savedAt: Date = Date()
     ) {
+        self.id = id
         self.panKind = panKind
         self.accountFingerprint = accountFingerprint
+        self.accountId = accountId
         self.fileName = fileName
         self.destinationPath = destinationPath
         self.fileEntry = fileEntry
@@ -350,6 +727,33 @@ public struct PendingTaskRecord: Codable, Identifiable, Equatable {
         self.isTransferFree = isTransferFree
         self.downloadedBytes = downloadedBytes
         self.totalBytes = totalBytes
+        self.taskGroupId = taskGroupId
+        self.taskGroupName = taskGroupName
+        self.resumeHint = resumeHint
+        self.savedFid = savedFid
+        self.linkSnapshot = linkSnapshot
+        self.savedAt = savedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        panKind = try c.decode(PanKind.self, forKey: .panKind)
+        accountFingerprint = try c.decodeIfPresent(String.self, forKey: .accountFingerprint) ?? ""
+        accountId = try c.decodeIfPresent(String.self, forKey: .accountId) ?? ""
+        fileName = try c.decode(String.self, forKey: .fileName)
+        destinationPath = try c.decode(String.self, forKey: .destinationPath)
+        fileEntry = try c.decode(PanFileEntry.self, forKey: .fileEntry)
+        shareRef = try c.decodeIfPresent(PanShareRef.self, forKey: .shareRef)
+        isTransferFree = try c.decodeIfPresent(Bool.self, forKey: .isTransferFree) ?? false
+        downloadedBytes = try c.decodeIfPresent(Int64.self, forKey: .downloadedBytes) ?? 0
+        totalBytes = try c.decodeIfPresent(Int64.self, forKey: .totalBytes) ?? 0
+        taskGroupId = try c.decodeIfPresent(String.self, forKey: .taskGroupId) ?? ""
+        taskGroupName = try c.decodeIfPresent(String.self, forKey: .taskGroupName) ?? ""
+        resumeHint = try c.decodeIfPresent(String.self, forKey: .resumeHint) ?? ""
+        savedFid = try c.decodeIfPresent(String.self, forKey: .savedFid)
+        linkSnapshot = try c.decodeIfPresent(String.self, forKey: .linkSnapshot) ?? ""
+        savedAt = try c.decodeIfPresent(Date.self, forKey: .savedAt) ?? Date()
     }
 }
 
@@ -419,16 +823,25 @@ public enum AdvisorStore {
     }
 }
 
-/// Deduplicated redacted log entry.
+/// Deduplicated redacted log entry with Simple vs Detailed visibility tag.
 public struct LogEntry: Identifiable, Equatable {
     public let id = UUID()
     public let timestamp: Date
     public let message: String
+    public let isDetail: Bool
     public var repeatCount: Int = 1
+
+    public init(timestamp: Date, message: String, isDetail: Bool = false, repeatCount: Int = 1) {
+        self.timestamp = timestamp
+        self.message = message
+        self.isDetail = isDetail
+        self.repeatCount = repeatCount
+    }
 }
 
-/// Live observable download task row model.
+/// Live observable download task row model (includes v2.5.1 `.waitingLink` state).
 public enum TaskRunState: String, Equatable {
+    case waitingLink = "等待取链"
     case queued = "排队中"
     case preparing = "准备中"
     case downloading = "下载中"
@@ -436,6 +849,7 @@ public enum TaskRunState: String, Equatable {
     case completed = "已完成"
     case failed = "失败"
     case cancelled = "已取消"
+    case skipped = "已跳过"
 }
 
 @MainActor
@@ -443,45 +857,106 @@ public final class DownloadTaskItem: ObservableObject, Identifiable {
     public let id: UUID
     public let panKind: PanKind
     public let accountFingerprint: String
+    public let accountId: String
     public let fileEntry: PanFileEntry
     public let shareRef: PanShareRef?
     public let isTransferFree: Bool
     public let destinationPath: String
+    public let taskGroupId: String
+    public let taskGroupName: String
 
     @Published public var fileName: String
-    @Published public var state: TaskRunState = .queued
+    @Published public var state: TaskRunState = .waitingLink
+    @Published public var isPlaceholder: Bool = false
+    @Published public var phaseText: String = ""
+    @Published public var protocolLabel: String = ""
     @Published public var downloadedBytes: Int64 = 0
     @Published public var totalBytes: Int64
     @Published public var speedBps: Double = 0
+    @Published public var displaySpeedBps: Double = 0
     @Published public var peakSpeedBps: Int64 = 0
     @Published public var activeConnections: Int = 0
     @Published public var targetConnections: Int = 0
     @Published public var laneProgress: [Double] = []
     @Published public var statusDetail: String = ""
+    @Published public var deletePending: Bool = false
 
     public var storedId: String? = nil
+    public var storedFileId: String? = nil
+    public var storedIdIsFolder: Bool = false
+    public var reusedStoredId: String? = nil
+    public var savedFid: String? = nil
+    public var linkSnapshot: String = ""
+    public var lastProgressAt: Date = Date()
+    public var failedAt: Date? = nil
+    public var pauseRequested: Bool = false
     public var activeDownloader: FusionDownloader? = nil
 
     public init(
         id: UUID = UUID(),
         panKind: PanKind,
         accountFingerprint: String,
+        accountId: String = "",
         fileEntry: PanFileEntry,
         shareRef: PanShareRef?,
         isTransferFree: Bool,
         destinationPath: String,
-        targetConnections: Int
+        targetConnections: Int,
+        taskGroupId: String = "",
+        taskGroupName: String = "",
+        isPlaceholder: Bool = false
     ) {
         self.id = id
         self.panKind = panKind
         self.accountFingerprint = accountFingerprint
+        self.accountId = accountId
         self.fileEntry = fileEntry
         self.shareRef = shareRef
         self.isTransferFree = isTransferFree
         self.destinationPath = destinationPath
+        self.taskGroupId = taskGroupId
+        self.taskGroupName = taskGroupName
         self.fileName = fileEntry.name
         self.totalBytes = fileEntry.size
         self.targetConnections = targetConnections
+        self.isPlaceholder = isPlaceholder
+        self.state = isPlaceholder ? .waitingLink : .queued
+    }
+
+    public var displayStatusText: String {
+        if deletePending { return "正在删除…" }
+        if state == .waitingLink {
+            return phaseText.isEmpty ? TaskRunState.waitingLink.rawValue : phaseText
+        }
+        if state == .downloading && !phaseText.isEmpty {
+            return phaseText
+        }
+        return state.rawValue
+    }
+
+    public func attachResolvedDownload(targetConnections: Int, totalBytes: Int64) {
+        self.isPlaceholder = false
+        self.phaseText = ""
+        self.targetConnections = targetConnections
+        if totalBytes > 0 { self.totalBytes = totalBytes }
+        if self.state == .waitingLink {
+            self.state = .queued
+        }
+    }
+
+    public func resetOnCompletion(total: Int64, peak: Int64, verifyDetail: String) {
+        self.isPlaceholder = false
+        self.phaseText = ""
+        self.downloadedBytes = total
+        if total > 0 { self.totalBytes = total }
+        self.peakSpeedBps = max(self.peakSpeedBps, peak)
+        self.speedBps = 0
+        self.displaySpeedBps = 0
+        self.activeConnections = 0
+        self.laneProgress = []
+        self.failedAt = nil
+        self.state = .completed
+        self.statusDetail = verifyDetail
     }
 
     public var progressFraction: Double {
@@ -499,13 +974,19 @@ public final class DownloadTaskItem: ObservableObject, Identifiable {
         PendingTaskRecord(
             panKind: panKind,
             accountFingerprint: accountFingerprint,
+            accountId: accountId,
             fileName: fileName,
             destinationPath: destinationPath,
             fileEntry: fileEntry,
             shareRef: shareRef,
             isTransferFree: isTransferFree,
             downloadedBytes: downloadedBytes,
-            totalBytes: totalBytes
+            totalBytes: totalBytes,
+            taskGroupId: taskGroupId,
+            taskGroupName: taskGroupName,
+            resumeHint: statusDetail,
+            savedFid: savedFid,
+            linkSnapshot: linkSnapshot
         )
     }
 }

@@ -211,6 +211,15 @@ public final class MiniWindowController {
         panel?.isVisible ?? false
     }
 
+    public func syncAppearance(themeMode: ThemeMode) {
+        guard let panel else { return }
+        switch themeMode {
+        case .light: panel.appearance = NSAppearance(named: .aqua)
+        case .dark: panel.appearance = NSAppearance(named: .darkAqua)
+        case .system: panel.appearance = nil
+        }
+    }
+
     public func toggle(appState: AppState, onOpenMain: @escaping () -> Void) {
         if let p = panel, p.isVisible {
             p.orderOut(nil)
@@ -244,11 +253,174 @@ public final class MiniWindowController {
             }
             self.panel = p
         }
+        syncAppearance(themeMode: appState.settings.themeMode)
         panel?.orderFrontRegardless()
     }
 
     public func hide() {
         panel?.orderOut(nil)
+    }
+}
+
+/// Non-activating bottom-right floating notification toast (`NSPanel`) for critical alerts
+/// (Aliyun/Xunlei renewal failure, device limit, startup update notice) even when main window is hidden.
+@MainActor
+public final class NotifyToastController {
+    public enum Kind {
+        case info, success, warning, error
+    }
+
+    private var panel: NSPanel?
+    private var dismissTask: Task<Void, Never>?
+    private var isHovered: Bool = false
+    private var currentTheme: ThemeMode = .system
+
+    public init() {}
+
+    public func syncAppearance(themeMode: ThemeMode) {
+        currentTheme = themeMode
+        guard let panel else { return }
+        switch themeMode {
+        case .light: panel.appearance = NSAppearance(named: .aqua)
+        case .dark: panel.appearance = NSAppearance(named: .darkAqua)
+        case .system: panel.appearance = nil
+        }
+    }
+
+    public func show(
+        title: String,
+        message: String,
+        kind: Kind = .warning,
+        themeMode: ThemeMode? = nil,
+        duration: TimeInterval = 6.0,
+        onTap: (() -> Void)? = nil
+    ) {
+        if let themeMode { currentTheme = themeMode }
+        dismissTask?.cancel()
+
+        let p: NSPanel
+        if let existing = panel {
+            p = existing
+        } else {
+            let created = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 340, height: 84),
+                styleMask: [.nonactivatingPanel, .borderless],
+                backing: .buffered,
+                defer: false
+            )
+            created.level = .floating
+            created.isOpaque = false
+            created.backgroundColor = .clear
+            created.hasShadow = true
+            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            self.panel = created
+            p = created
+        }
+
+        syncAppearance(themeMode: currentTheme)
+        let root = NotifyToastContentView(
+            title: title,
+            message: message,
+            kind: kind,
+            onHoverChanged: { [weak self] hovering in
+                guard let self else { return }
+                self.isHovered = hovering
+                if hovering {
+                    self.dismissTask?.cancel()
+                } else {
+                    self.scheduleDismiss(after: 2.5)
+                }
+            },
+            onDismiss: { [weak self] in
+                self?.hide()
+            },
+            onTap: { [weak self] in
+                onTap?()
+                self?.hide()
+            }
+        )
+        p.contentView = NSHostingView(rootView: root)
+
+        if let screen = NSScreen.main {
+            let f = screen.visibleFrame
+            p.setFrameOrigin(NSPoint(x: f.maxX - 360, y: f.minY + 28))
+        }
+        p.orderFrontRegardless()
+        scheduleDismiss(after: duration)
+    }
+
+    public func hide() {
+        dismissTask?.cancel()
+        panel?.orderOut(nil)
+    }
+
+    private func scheduleDismiss(after seconds: TimeInterval) {
+        dismissTask?.cancel()
+        dismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(1.0, seconds) * 1_000_000_000))
+            guard let self, !Task.isCancelled, !self.isHovered else { return }
+            self.hide()
+        }
+    }
+}
+
+private struct NotifyToastContentView: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: String
+    let message: String
+    let kind: NotifyToastController.Kind
+    let onHoverChanged: (Bool) -> Void
+    let onDismiss: () -> Void
+    let onTap: () -> Void
+
+    var body: some View {
+        let p = GeZiPalette.for(scheme)
+        let accent: Color = {
+            switch kind {
+            case .info: return p.primary
+            case .success: return p.success
+            case .warning: return p.warning
+            case .error: return p.danger
+            }
+        }()
+
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(accent)
+                .frame(width: 8, height: 8)
+                .shadow(color: accent.opacity(0.6), radius: 4)
+                .padding(.top, 5)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(p.textPrimary)
+                    .lineLimit(1)
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(p.textSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(p.textTertiary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(width: 340, alignment: .leading)
+        .background(p.surface.opacity(0.97))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(p.borderStrong, lineWidth: 1)
+        )
+        .onHover(perform: onHoverChanged)
+        .onTapGesture(perform: onTap)
     }
 }
 

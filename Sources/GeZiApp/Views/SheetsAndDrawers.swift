@@ -325,16 +325,20 @@ public struct PendingResumeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var selectedIds: Set<UUID> = []
+    @State private var showMismatchConfirm = false
 
     public var body: some View {
         let p = GeZiPalette.for(scheme)
+        let chosen = appState.pendingRecords.filter { selectedIds.contains($0.id) }
+        let mismatchCount = chosen.filter { appState.pendingAccountMatch(for: $0) == .mismatched }.count
+
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("发现未完成的下载任务（\(appState.pendingRecords.count)）")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(p.textPrimary)
-                    Text("本地 .geziresume 断点状态已保留，可一键继续或彻底丢弃。")
+                    Text("本地 .geziresume 断点状态与待取链记录已保留，可一键原地续传或彻底丢弃。")
                         .font(.system(size: 12))
                         .foregroundColor(p.textSecondary)
                 }
@@ -348,9 +352,11 @@ public struct PendingResumeSheet: View {
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
                 ScrollView {
-                    VStack(spacing: 6) {
-                        ForEach(appState.pendingRecords) { rec in
+                    VStack(spacing: 0) {
+                        ForEach(Array(appState.pendingRecords.enumerated()), id: \.element.id) { idx, rec in
+                            if idx > 0 { Divider().padding(.leading, 34) }
                             let checked = selectedIds.contains(rec.id)
+                            let match = appState.pendingAccountMatch(for: rec)
                             HStack(spacing: 10) {
                                 Image(systemName: checked ? "checkmark.square.fill" : "square")
                                     .foregroundColor(checked ? p.primary : p.textTertiary)
@@ -360,30 +366,31 @@ public struct PendingResumeSheet: View {
                                         .font(.system(size: 12.5, weight: .medium))
                                         .foregroundColor(p.textPrimary)
                                         .lineLimit(1)
-                                    let progressSummary = "\(FormatUtil.size(rec.downloadedBytes)) / \(FormatUtil.size(rec.totalBytes)) (\(FormatUtil.percent(rec.downloadedBytes, rec.totalBytes)))"
+                                    let progressSummary = "\(FormatUtil.size(rec.downloadedBytes)) / \(rec.totalBytes > 0 ? FormatUtil.size(rec.totalBytes) : "未知") (\(FormatUtil.percent(rec.downloadedBytes, rec.totalBytes)))"
                                     Text(progressSummary)
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundColor(p.textTertiary)
                                 }
                                 Spacer()
+                                matchBadge(match, p: p)
                             }
-                            .padding(10)
-                            .background(p.surface)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.border, lineWidth: 1))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 9)
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 if checked { selectedIds.remove(rec.id) } else { selectedIds.insert(rec.id) }
                             }
                         }
                     }
+                    .background(p.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.border, lineWidth: 1))
                 }
-                .frame(maxHeight: 260)
+                .frame(maxHeight: 280)
             }
 
             HStack {
                 Button("丢弃选中") {
-                    let chosen = appState.pendingRecords.filter { selectedIds.contains($0.id) }
                     appState.discardPendingRecords(chosen)
                     if appState.pendingRecords.isEmpty { dismiss() }
                 }
@@ -392,24 +399,53 @@ public struct PendingResumeSheet: View {
 
                 Spacer()
 
-                Button("稍后再说") { dismiss() }
+                Button("取消") { dismiss() }
                     .buttonStyle(GeZiSecondaryButtonStyle())
 
-                Button("继续下载 (\(selectedIds.count))") {
-                    let chosen = appState.pendingRecords.filter { selectedIds.contains($0.id) }
-                    appState.resumePendingRecords(chosen)
-                    dismiss()
+                Button("全部续传 (\(selectedIds.count))") {
+                    if mismatchCount > 0 {
+                        showMismatchConfirm = true
+                    } else {
+                        appState.resumePendingRecords(chosen, allowAccountMismatch: false)
+                        dismiss()
+                    }
                 }
                 .buttonStyle(GeZiSolidButtonStyle())
                 .disabled(selectedIds.isEmpty)
             }
         }
         .padding(20)
-        .frame(width: 560)
+        .frame(width: 540)
         .background(p.appBg)
         .onAppear {
             selectedIds = Set(appState.pendingRecords.map(\.id))
         }
+        .alert("部分待续传任务与当前登录账号不一致（\(mismatchCount) 项）", isPresented: $showMismatchConfirm) {
+            Button("仍尝试续传") {
+                appState.resumePendingRecords(chosen, allowAccountMismatch: true)
+                dismiss()
+            }
+            Button("取消（切换原账号后再试）", role: .cancel) {}
+        } message: {
+            Text("这些任务在切换账号或重新登录前创建。仍可尝试利用加密缓存直链或当前账号续传。")
+        }
+    }
+
+    private func matchBadge(_ match: AppState.PendingAccountMatch, p: GeZiPalette) -> some View {
+        let (label, fg, bg): (String, Color, Color) = {
+            switch match {
+            case .matched: return ("可续传", p.success, p.success.opacity(0.14))
+            case .mismatched: return ("账号不一致", p.warning, p.warningLight)
+            case .notLoggedIn: return ("未登录", p.warning, p.warningLight)
+            }
+        }()
+        return Text(label)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(bg)
+            .clipShape(Capsule())
     }
 }
 
@@ -465,8 +501,14 @@ public struct QrLoginSheet: View {
         .padding(24)
         .frame(width: 360)
         .background(p.appBg)
-        .onAppear { startLoginFlow() }
-        .onDisappear { pollTask?.cancel() }
+        .onAppear {
+            _ = LoginWindowMutex.shared.acquire()
+            startLoginFlow()
+        }
+        .onDisappear {
+            pollTask?.cancel()
+            LoginWindowMutex.shared.release()
+        }
     }
 
     private func startLoginFlow() {
@@ -665,7 +707,7 @@ public struct ExportLinksSheet: View {
 
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("导出下载直链（\(appState.exportModalPan.displayName) · \(appState.exportModalItems.count) 项）")
+                Text("获取下载直链（\(appState.exportModalPan.displayName) · \(appState.exportModalItems.count) 项）")
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(p.textPrimary)
                 Spacer()
@@ -679,10 +721,43 @@ public struct ExportLinksSheet: View {
             }
 
             if appState.exportModalPan == .quark || appState.exportModalPan == .uc {
-                Text("提示：夸克 / UC 直链校验 Cookie 与 Referer，使用 aria2c / curl / Motrix 时请保留完整请求头。")
+                Text("夸克 / UC 直链校验 Cookie 与 Referer，且有效期较短，请尽快下载。")
                     .font(.system(size: 11.5))
-                    .foregroundColor(p.warning)
+                    .foregroundColor(p.textSecondary)
             }
+
+            // Read-only, non-selectable file card list (v2.5.0)
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(Array(appState.exportModalItems.enumerated()), id: \.offset) { idx, item in
+                        if idx > 0 { Divider().padding(.leading, 38) }
+                        HStack(spacing: 8) {
+                            Text("\(idx + 1)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(p.textTertiary)
+                                .frame(width: 22, alignment: .trailing)
+                            FileTypeIconView(name: item.outputPath, isDir: false)
+                            Text(item.outputPath)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(p.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            if item.size > 0 {
+                                Text(FormatUtil.size(item.size))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(p.textTertiary)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                    }
+                }
+            }
+            .frame(maxHeight: 130)
+            .background(p.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.border, lineWidth: 1))
 
             ScrollView {
                 Text(rendered)
@@ -692,19 +767,24 @@ public struct ExportLinksSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
             }
-            .frame(height: 280)
+            .frame(height: 180)
             .background(p.surface)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.borderStrong, lineWidth: 1))
 
             HStack {
+                Button("导出到文件…") {
+                    exportToFile(rendered)
+                }
+                .buttonStyle(GeZiSecondaryButtonStyle())
+
                 Spacer()
                 Button("关闭") { dismiss() }
                     .buttonStyle(GeZiSecondaryButtonStyle())
                 Button("复制全部") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(rendered, forType: .string)
-                    appState.showToast("已复制到剪贴板", level: .success)
+                    appState.showIslandNotice("已复制到剪贴板", level: .success)
                 }
                 .buttonStyle(GeZiSolidButtonStyle())
             }
@@ -713,9 +793,24 @@ public struct ExportLinksSheet: View {
         .frame(width: 680)
         .background(p.appBg)
     }
+
+    private func exportToFile(_ content: String) {
+        let panel = NSSavePanel()
+        let ext = (format == .aria2 || format == .curl) ? "sh" : "txt"
+        panel.nameFieldStringValue = "gezi-\(appState.exportModalPan.keyName)-links.\(ext)"
+        panel.allowedContentTypes = [.plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try content.write(to: url, atomically: true, encoding: .utf8)
+                appState.showIslandNotice("直链已导出至 \(url.lastPathComponent)", level: .success)
+            } catch {
+                appState.showIslandNotice("导出失败：\(error.localizedDescription)", level: .error)
+            }
+        }
+    }
 }
 
-// MARK: - 7. Multi-Account List Sheet
+// MARK: - 7. Multi-Account List Sheet (Flat Hairline Layout with Active Accent Bar)
 
 public struct AccountListSheet: View {
     @EnvironmentObject private var appState: AppState
@@ -745,26 +840,47 @@ public struct AccountListSheet: View {
                     .frame(maxWidth: .infinity, minHeight: 120)
             } else {
                 ScrollView {
-                    VStack(spacing: 8) {
-                        ForEach(list) { prof in
+                    VStack(spacing: 0) {
+                        ForEach(Array(list.enumerated()), id: \.element.id) { idx, prof in
+                            if idx > 0 { Divider().padding(.leading, 14) }
                             HStack(spacing: 10) {
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(prof.isPrimary ? p.primary : Color.clear)
+                                    .frame(width: 3, height: 32)
+
                                 AvatarBadgeView(name: prof.nickname, avatarUrl: prof.avatarUrl, size: 34)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(prof.nickname)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(p.textPrimary)
-                                    Text("保存于 \(prof.savedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    HStack(spacing: 6) {
+                                        Text(prof.nickname)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundColor(p.textPrimary)
+                                        if prof.isPrimary {
+                                            Text("当前")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundColor(p.primary)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(p.primaryLight)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    let sub = prof.remark.isEmpty
+                                        ? "保存于 \(prof.savedAt.formatted(date: .abbreviated, time: .shortened))"
+                                        : "\(prof.remark) · \(prof.savedAt.formatted(date: .abbreviated, time: .shortened))"
+                                    Text(sub)
                                         .font(.system(size: 11))
                                         .foregroundColor(p.textTertiary)
                                 }
                                 Spacer()
-                                Button("切换使用") {
-                                    Task {
-                                        await appState.switchAccount(prof)
-                                        dismiss()
+                                if !prof.isPrimary {
+                                    Button("切换使用") {
+                                        Task {
+                                            await appState.switchAccount(prof)
+                                            dismiss()
+                                        }
                                     }
+                                    .buttonStyle(GeZiSecondaryButtonStyle())
                                 }
-                                .buttonStyle(GeZiSolidButtonStyle())
                                 Button {
                                     appState.deleteAccountProfile(prof)
                                 } label: {
@@ -772,15 +888,17 @@ public struct AccountListSheet: View {
                                         .foregroundColor(p.danger)
                                 }
                                 .buttonStyle(.plain)
+                                .help("删除此账号档案（仅影响\(panKind.shortName)）")
                             }
-                            .padding(10)
-                            .background(p.surface)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.border, lineWidth: 1))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 10)
                         }
                     }
+                    .background(p.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.border, lineWidth: 1))
                 }
-                .frame(maxHeight: 280)
+                .frame(maxHeight: 300)
             }
         }
         .padding(20)
@@ -858,6 +976,8 @@ public struct XunleiAccountLoginSheet: View {
         .padding(20)
         .frame(width: 400)
         .background(p.appBg)
+        .onAppear { _ = LoginWindowMutex.shared.acquire() }
+        .onDisappear { LoginWindowMutex.shared.release() }
     }
 
     private func sendSms() {
@@ -925,7 +1045,7 @@ public struct UpdatePromptSheet: View {
                         Text("发现新版本 \(rel.tagName)")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(p.textPrimary)
-                        Text("当前版本 v\(GitHubReleaseChecker.currentVersion.description)")
+                        Text("当前版本 v\(GitHubReleaseChecker.currentVersion.description) [请退出软件再更新]")
                             .font(.system(size: 12))
                             .foregroundColor(p.textSecondary)
                     }
@@ -933,19 +1053,72 @@ public struct UpdatePromptSheet: View {
                 }
 
                 ScrollView {
-                    Text(rel.body.isEmpty ? "请点击下方按钮前往 GitHub Releases 查看完整更新说明。" : rel.body)
-                        .font(.system(size: 12.5))
-                        .foregroundColor(p.textPrimary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
+                    MarkdownReleaseNotesView(
+                        markdown: rel.body.isEmpty ? "请点击下方按钮下载或前往 GitHub Releases 查看完整更新说明。" : rel.body
+                    )
+                    .padding(12)
                 }
-                .frame(height: 200)
+                .frame(height: 210)
                 .background(p.surface)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.border, lineWidth: 1))
 
+                // Independent update package download progress card (v2.5.0/v2.5.1)
+                if let dl = appState.updateDownload {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("\(dl.source.rawValue) · \(dl.fileName)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(p.textPrimary)
+                                .lineLimit(1)
+                            Spacer()
+                            switch dl.phase {
+                            case .resolving(let msg):
+                                Text(msg).font(.system(size: 11)).foregroundColor(p.primary)
+                            case .downloading:
+                                Text("\(FormatUtil.percent(dl.downloadedBytes, dl.totalBytes)) · \(FormatUtil.speed(dl.speedBps))")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(p.success)
+                            case .completed:
+                                Text("下载完成").font(.system(size: 11, weight: .semibold)).foregroundColor(p.success)
+                            case .failed(let msg):
+                                Text(msg).font(.system(size: 11)).foregroundColor(p.danger).lineLimit(1)
+                            case .cancelled, .idle:
+                                Text("已取消").font(.system(size: 11)).foregroundColor(p.textTertiary)
+                            }
+                        }
+
+                        if dl.isRunning || (dl.totalBytes > 0 && dl.downloadedBytes > 0) {
+                            ProgressView(value: dl.progressFraction)
+                                .progressViewStyle(.linear)
+                        }
+
+                        HStack {
+                            if dl.isRunning {
+                                Text("关闭弹窗后将在顶部灵动岛继续显示进度")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(p.textTertiary)
+                                Spacer()
+                                Button("取消下载") { appState.cancelUpdateDownload() }
+                                    .buttonStyle(GeZiSecondaryButtonStyle())
+                            } else if case .completed(let path) = dl.phase {
+                                Spacer()
+                                Button("在 Finder 中查看") {
+                                    PlayerLocator.revealInFinder(path)
+                                    dismiss()
+                                }
+                                .buttonStyle(GeZiSolidButtonStyle())
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(p.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.borderStrong, lineWidth: 1))
+                }
+
                 HStack {
-                    Button("忽略此版本") {
+                    Button("不再提示 \(rel.tagName)") {
                         appState.settings.ignoredVersionTag = rel.tagName
                         appState.hasUnseenUpdate = false
                         dismiss()
@@ -956,21 +1129,25 @@ public struct UpdatePromptSheet: View {
 
                     Spacer()
 
-                    Button("稍后再说") { dismiss() }
-                        .buttonStyle(GeZiSecondaryButtonStyle())
-
-                    Button("前往下载") {
-                        let target = rel.assetUrl.isEmpty ? rel.htmlUrl : rel.assetUrl
-                        if let url = URL(string: target) {
+                    Button("GitHub 下载") {
+                        if !rel.assetUrl.isEmpty {
+                            appState.startUpdateDownload(source: .github)
+                        } else if let url = URL(string: rel.htmlUrl) {
                             NSWorkspace.shared.open(url)
                         }
-                        dismiss()
+                    }
+                    .buttonStyle(GeZiSecondaryButtonStyle())
+                    .disabled(appState.updateDownload?.isRunning == true)
+
+                    Button("夸克下载") {
+                        appState.startUpdateDownload(source: .quark)
                     }
                     .buttonStyle(GeZiSolidButtonStyle())
+                    .disabled(appState.updateDownload?.isRunning == true)
                 }
             }
             .padding(20)
-            .frame(width: 520)
+            .frame(width: 540)
             .background(p.appBg)
         } else {
             EmptyView()

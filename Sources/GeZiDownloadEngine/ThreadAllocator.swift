@@ -18,10 +18,10 @@
 import Foundation
 import GeZiCore
 
-/// Allocates a cloud drive's connection budget proportionally by file size with floor protection
-/// and water-filling slack redistribution (exact port of upstream `ThreadAllocator`).
+/// Per-task independent connection allocator (v2.5.1: each task gets full `perFileCap` up to `2048`
+/// without cross-task dilution, fixing the Quark 512 -> 256 bug).
 public enum ThreadAllocator {
-    public static let defaultBudget = 4096
+    public static let defaultBudget = 2048
     public static let minPerFile = 4
 
     public static func allocate(
@@ -31,80 +31,132 @@ public enum ThreadAllocator {
         minPerFile: Int = minPerFile,
         concurrency: Int = 1
     ) -> [Int] {
-        let cap = max(1, perFileCap)
-        let floorVal = min(cap, max(1, minPerFile))
-        let n = sizes.count
-        if n == 0 { return [] }
-        if n == 1 { return [cap] }
+        _ = budget
+        _ = minPerFile
+        _ = concurrency
+        guard !sizes.isEmpty else { return [] }
+        let each = min(max(1, perFileCap), defaultBudget)
+        return Array(repeating: each, count: sizes.count)
+    }
+}
 
-        let k = max(1, concurrency)
-        let waves = (n + k - 1) / k
-        let effBudget = Int64(budget) * Int64(max(1, waves))
+/// Adaptive chunk planner with size-tiered segment lengths and 1 MB head-zone prioritization
+/// (port of upstream `ChunkSplitter.cs`).
+public enum ChunkSplitter {
+    public static let maxRealConcurrency = 2048
 
-        let totalSize: Int64 = sizes.reduce(0) { $0 + max(0, $1) }
-        if totalSize <= 0 {
-            let even = Int(min(Int64(cap), max(Int64(floorVal), effBudget / Int64(n))))
-            return Array(repeating: even, count: n)
+    /// Caps requested concurrency based on file size so small files do not spin idle workers.
+    public static func usefulConcurrency(totalBytes: Int64, requested: Int) -> Int {
+        let req = requested > 0 ? min(requested, maxRealConcurrency) : 1
+        guard totalBytes > 0 else { return req }
+        let minSeg: Int64
+        if totalBytes < 8 * 1024 * 1024 {
+            minSeg = 512 * 1024
+        } else if totalBytes < 64 * 1024 * 1024 {
+            minSeg = 256 * 1024
+        } else {
+            minSeg = 128 * 1024
+        }
+        var useful = totalBytes / minSeg
+        if useful < 1 { useful = 1 }
+        if useful > Int64(maxRealConcurrency) { useful = Int64(maxRealConcurrency) }
+        return min(req, Int(useful))
+    }
+
+    /// Splits `[0, totalBytes - 1]` into contiguous, ascending byte ranges with size-tiered segments
+    /// and a 1 MB head zone (for files >= 8 MB) to accelerate start-of-file playback.
+    public static func split(
+        totalBytes: Int64,
+        threads: Int,
+        zoomHead: Bool = false,
+        seqMaxSegBytes: Int64 = 0
+    ) -> [(start: Int64, end: Int64)] {
+        guard totalBytes > 0 else { return [] }
+
+        let eff = max(1, min(threads > 0 ? threads : 1, maxRealConcurrency))
+
+        let minSegBytes: Int64
+        if totalBytes < 8 * 1024 * 1024 {
+            minSegBytes = 512 * 1024
+        } else if totalBytes < 64 * 1024 * 1024 {
+            minSegBytes = 256 * 1024
+        } else {
+            minSegBytes = 128 * 1024
         }
 
-        var result = [Int](repeating: floorVal, count: n)
-        for i in 0..<n {
-            let share = sizes[i] > 0 ? Double(effBudget) * (Double(sizes[i]) / Double(totalSize)) : 0
-            var t = Int(share.rounded())
-            if t < floorVal { t = floorVal }
-            if t > cap { t = cap }
-            result[i] = t
+        let maxSegBytes: Int64
+        if totalBytes < 32 * 1024 * 1024 {
+            maxSegBytes = 1 * 1024 * 1024
+        } else if totalBytes < 256 * 1024 * 1024 {
+            maxSegBytes = 2 * 1024 * 1024
+        } else if totalBytes < 2 * 1024 * 1024 * 1024 {
+            maxSegBytes = 8 * 1024 * 1024
+        } else {
+            maxSegBytes = 16 * 1024 * 1024
         }
 
-        // Trim rounding overshoot without dropping below floor
-        var sum = result.reduce(Int64(0)) { $0 + Int64($1) }
-        var guardCount = 0
-        while sum > effBudget && guardCount < 100_000 {
-            guardCount += 1
-            var best = -1
-            for i in 0..<n where result[i] > floorVal {
-                if best < 0 || result[i] > result[best] { best = i }
-            }
-            if best < 0 { break }
-            result[best] -= 1
-            sum -= 1
+        let maxPartsGuard: Int64 = 65_536
+
+        var seg = totalBytes / (Int64(eff) * 8)
+        if seg < minSegBytes { seg = minSegBytes }
+        if seg > maxSegBytes { seg = maxSegBytes }
+        if zoomHead && seqMaxSegBytes > 0 && seg > seqMaxSegBytes {
+            seg = max(minSegBytes, seqMaxSegBytes)
         }
+        if seg < 1 { seg = 1 }
 
-        // Water-filling: redistribute slack left by capped files proportionally to uncapped files
-        for _ in 0..<64 {
-            let used = result.reduce(Int64(0)) { $0 + Int64($1) }
-            var slack = effBudget - used
-            if slack <= 0 { break }
+        var n = (totalBytes + seg - 1) / seg
+        if n < 1 { n = 1 }
+        if n > maxPartsGuard { n = maxPartsGuard }
 
-            let activeSize: Int64 = (0..<n).reduce(0) { acc, i in
-                (sizes[i] > 0 && result[i] < cap) ? acc + sizes[i] : acc
+        let finalSeg = max(Int64(1), (totalBytes + n - 1) / n)
+
+        // Head-zone finer slicing for files >= 8 MB (1 MB head segments up to min(64 MB, total / 4))
+        let headZoneMinTotal: Int64 = 8 * 1024 * 1024
+        let headZoneMaxBytes: Int64 = 64 * 1024 * 1024
+        let headSegDefault: Int64 = 1 * 1024 * 1024
+        let headMaxParts: Int64 = 256
+
+        if totalBytes >= headZoneMinTotal {
+            let headZone = min(headZoneMaxBytes, totalBytes / 4)
+            var headSeg = headSegDefault
+            var headParts: Int64
+            if zoomHead {
+                let minHeadSeg: Int64 = 32 * 1024
+                let zoomParts = Int64(max(2, min(512, eff)))
+                headSeg = max(minHeadSeg, min(headSegDefault, headZone / zoomParts))
+                headParts = max(2, min(zoomParts, headZone / headSeg))
+            } else {
+                headParts = min(headMaxParts, headZone / headSeg)
             }
-            if activeSize <= 0 { break }
 
-            var progressed = false
-            for i in 0..<n where sizes[i] > 0 && result[i] < cap {
-                var add = (slack * sizes[i]) / activeSize
-                if add <= 0 { continue }
-                let room = Int64(cap - result[i])
-                if add > room { add = room }
-                result[i] += Int(add)
-                progressed = true
-            }
-            if progressed { continue }
-
-            // Distribute remaining single units to largest uncapped files
-            for _ in 0..<n where slack > 0 {
-                var best = -1
-                for i in 0..<n where sizes[i] > 0 && result[i] < cap {
-                    if best < 0 || sizes[i] > sizes[best] { best = i }
+            let headEnd = headParts * headSeg - 1
+            let remainTotal = totalBytes - (headEnd + 1)
+            if headParts >= 2 && remainTotal >= minSegBytes {
+                var result: [(start: Int64, end: Int64)] = []
+                result.reserveCapacity(Int(headParts + n))
+                var cursor: Int64 = 0
+                for _ in 0..<headParts {
+                    result.append((cursor, cursor + headSeg - 1))
+                    cursor += headSeg
                 }
-                if best < 0 { break }
-                result[best] += 1
-                slack -= 1
+                while cursor < totalBytes {
+                    let e = min(cursor + finalSeg - 1, totalBytes - 1)
+                    result.append((cursor, e))
+                    cursor = e + 1
+                }
+                return result
             }
-            break
         }
 
-        return result
+        var parts: [(start: Int64, end: Int64)] = []
+        parts.reserveCapacity(Int(n))
+        for i in 0..<n {
+            let s = i * finalSeg
+            if s >= totalBytes { break }
+            let e = min(s + finalSeg - 1, totalBytes - 1)
+            parts.append((s, e))
+        }
+        return parts
     }
 }

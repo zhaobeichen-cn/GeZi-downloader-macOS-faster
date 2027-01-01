@@ -267,20 +267,19 @@ final class DownloadEngineTests: XCTestCase {
     }
 
     func testThreadAllocatorProportionalAndWaveAllocation() {
-        // Single file uses perFileCap up to budget
-        XCTAssertEqual(ThreadAllocator.allocate(sizes: [100_000_000], perFileCap: 512, budget: 4096, concurrency: 3), [512])
+        // v2.5.1: Per-task independent concurrency (no cross-task budget dilution; fixes Quark 512 -> 256 bug)
+        XCTAssertEqual(ThreadAllocator.allocate(sizes: [100_000_000], perFileCap: 512, budget: 2048, concurrency: 3), [512])
 
-        // Multiple files divide budget proportionally with floor
         let alloc = ThreadAllocator.allocate(
             sizes: [10_000_000, 90_000_000],
             perFileCap: 512,
-            budget: 200,
+            budget: 512,
             minPerFile: 16,
             concurrency: 2
         )
-        XCTAssertEqual(alloc.reduce(0, +), 200)
-        XCTAssertGreaterThanOrEqual(alloc[0], 16)
-        XCTAssertGreaterThan(alloc[1], alloc[0])
+        XCTAssertEqual(alloc, [512, 512])
+        // Clamps above unified 2048 real concurrency ceiling
+        XCTAssertEqual(ThreadAllocator.allocate(sizes: [500_000_000], perFileCap: 4096), [2048])
     }
 
     func testIntegrityVerifierZeroSamplesReportsSkipped() async throws {

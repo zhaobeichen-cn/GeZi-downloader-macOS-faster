@@ -17,21 +17,67 @@
 
 import Foundation
 
-/// Heuristic local scorer for candidate CDN direct download links.
+/// Heuristic local scorer and expiry parser for candidate CDN direct download links.
 public enum LinkQuality {
-    public static func score(_ url: String?) -> Int {
+    public static let shortLifetimeSeconds: Int64 = 600
+
+    private static let expiresParamRegex = try! NSRegularExpression(
+        pattern: #"(?:[?&]|^)(?:Expires|expire|x-oss-expires)=([0-9A-Fa-f]{8,13})(?:&|$)"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Parses Unix expiry timestamp (seconds) from `Expires`, `expire`, or `x-oss-expires`
+    /// supporting 10-digit seconds, 13-digit milliseconds, and 8-char hex timestamps.
+    public static func expiresUnix(_ url: String?) -> Int64 {
+        guard let url, !url.isEmpty else { return 0 }
+        let ns = url as NSString
+        guard let m = expiresParamRegex.firstMatch(in: url, range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 1 else {
+            return 0
+        }
+        let raw = ns.substring(with: m.range(at: 1))
+        if raw.count == 13, let ms = Int64(raw), ms > 1_000_000_000_000 {
+            return ms / 1000
+        }
+        if raw.count == 10, let sec = Int64(raw), sec > 1_000_000_000 {
+            return sec
+        }
+        if raw.count == 8, let hexSec = Int64(raw, radix: 16), hexSec > 1_000_000_000 {
+            return hexSec
+        }
+        if let sec = Int64(raw), sec > 1_000_000_000 {
+            return sec
+        }
+        return 0
+    }
+
+    public static func score(_ url: String?, nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) -> Int {
         guard let url, url.count > 20 else { return -1 }
         let lower = url.lowercased()
         var s = 0
         if lower.hasPrefix("https://") { s += 100 }
         if lower.contains("auth_key=") { s += 30 }
-        if lower.contains("expires=") { s += 15 }
+        if lower.contains("expires=") || lower.contains("x-oss-expires=") { s += 15 }
         if lower.contains("signature=") { s += 15 }
         if lower.contains(".quark.cn") { s += 10 }
         if lower.contains(".uc.cn") { s += 6 }
         if lower.contains("cdn") { s += 5 }
         if lower.contains("error") || lower.contains("denied") || lower.contains("forbidden") { s -= 200 }
         if url.count < 60 { s -= 20 }
+
+        let exp = expiresUnix(url)
+        if exp > 0 {
+            let rem = exp - nowUnix
+            if rem <= 0 {
+                s -= 300
+            } else if rem < shortLifetimeSeconds {
+                s -= 60
+            } else if rem >= 6 * 3600 {
+                s += 25
+            } else if rem >= 3600 {
+                s += 15
+            }
+        }
         return s
     }
 }
@@ -42,8 +88,13 @@ public enum LogRedactor {
     private static let minSecretLength = 8
 
     private static let querySecretRegex = try! NSRegularExpression(
-        pattern: #"(?<![A-Za-z0-9])(Signature|sign|st|auth_key|authkey|token|access_token|refresh_token|pan_token|__puus|__pus|ckey|expires_key|e)[=:]([^&\s"'<>]{4,})"#,
+        pattern: #"(?<![A-Za-z0-9])(Signature|sign|st|auth_key|authkey|token|access_token|refresh_token|pan_token|__puus|__pus|ckey|expires_key|deviceid|device_id|x-captcha-token|captcha_token|captcha-token)[=:]\s*([^&\s"'<>]{4,})"#,
         options: [.caseInsensitive]
+    )
+
+    private static let queryShortERegex = try! NSRegularExpression(
+        pattern: #"(?<=[?&])(e)=([^&\s"'<>]{4,})"#,
+        options: []
     )
 
     private static let headerSecretRegex = try! NSRegularExpression(
@@ -60,8 +111,15 @@ public enum LogRedactor {
         guard !text.isEmpty else { return text }
         var s = text
 
-        // 1. Query secrets (preserve first 4 chars if >= 8 chars, idempotent)
+        // 1. Query/KV secrets (preserve first 4 chars if >= 8 chars, idempotent)
         s = replaceMatches(in: s, regex: querySecretRegex) { str, match in
+            let name = (str as NSString).substring(with: match.range(at: 1))
+            let val = (str as NSString).substring(with: match.range(at: 2))
+            return "\(name)=\(maskValue(val))"
+        }
+
+        // 1b. Query-only short `e=` expiry/token param (avoids mangling ordinary English words)
+        s = replaceMatches(in: s, regex: queryShortERegex) { str, match in
             let name = (str as NSString).substring(with: match.range(at: 1))
             let val = (str as NSString).substring(with: match.range(at: 2))
             return "\(name)=\(maskValue(val))"

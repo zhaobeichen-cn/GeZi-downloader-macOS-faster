@@ -16,6 +16,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/agpl-3.0>.
 
 import Foundation
+import CryptoKit
 import Security
 import GeZiCore
 
@@ -49,6 +50,7 @@ public enum AliyunConstants {
     public static let batchPath = "/adrive/v4/batch"
     public static let asyncTaskGetPath = "/v2/async_task/get"
     public static let ownDownloadUrlPath = "/v2/file/get_download_url"
+    public static let openApiDownloadUrl = "https://openapi.alipan.com/adrive/v1.0/openFile/getDownloadUrl"
     public static let recyclebinTrashPath = "/v2/recyclebin/trash"
     public static let driveMigratePath = "/v2/user/driveMigrate"
 
@@ -58,10 +60,81 @@ public enum AliyunConstants {
     public static let deviceSessionMinutes = 25
 }
 
+/// Process-wide coordinator serializing concurrent Aliyun `refresh_token` exchanges keyed by SHA-256
+/// of the old refresh token, with a short-lived result cache so concurrent instances never race and
+/// invalidate a single-use `refresh_token`.
+public actor AliyunRefreshCoordinator {
+    public struct RefreshResult: Sendable {
+        public let accessToken: String
+        public let refreshToken: String
+        public let driveId: String
+        public let expiresAt: Date
+
+        public init(accessToken: String, refreshToken: String, driveId: String, expiresAt: Date) {
+            self.accessToken = accessToken
+            self.refreshToken = refreshToken
+            self.driveId = driveId
+            self.expiresAt = expiresAt
+        }
+    }
+
+    public static let shared = AliyunRefreshCoordinator()
+
+    private var cache: [String: RefreshResult] = [:]
+    private var inFlight: [String: Task<RefreshResult, Error>] = [:]
+
+    public static func tokenKey(_ refreshToken: String, authBase: String = AliyunConstants.authBase) -> String {
+        let normalizedBase = authBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let digest = SHA256.hash(data: Data("\(normalizedBase)|\(refreshToken)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func resetCache() {
+        cache.removeAll()
+    }
+
+    public func refresh(
+        oldRefreshToken: String,
+        authBase: String,
+        operation: @escaping @Sendable () async throws -> RefreshResult
+    ) async throws -> RefreshResult {
+        let now = Date()
+        prune(now: now)
+
+        let key = Self.tokenKey(oldRefreshToken, authBase: authBase)
+        if let hit = cache[key], now < hit.expiresAt {
+            return hit
+        }
+        if let running = inFlight[key] {
+            return try await running.value
+        }
+
+        let task = Task<RefreshResult, Error> {
+            try await operation()
+        }
+        inFlight[key] = task
+
+        do {
+            let result = try await task.value
+            inFlight.removeValue(forKey: key)
+            cache[key] = result
+            return result
+        } catch {
+            inFlight.removeValue(forKey: key)
+            throw error
+        }
+    }
+
+    private func prune(now: Date) {
+        guard !cache.isEmpty else { return }
+        cache = cache.filter { $0.value.expiresAt > now }
+    }
+}
+
 /// Aliyun Drive provider with single-flight OAuth refresh_token rotation,
 /// secp256k1 device session signing, resource/backup drive migration,
-/// share listing, batch v4 transfer + delayed cleanup, and direct link fallback.
-public final class AliyunClient: PanProvider {
+/// share listing, batch v4 transfer + delayed cleanup, and 3-tier direct link fallback.
+public final class AliyunClient: PanProvider, PanLegacyTempCleaner {
     private let session: URLSession
     private let apiBase: String
     private let authBase: String
@@ -75,6 +148,7 @@ public final class AliyunClient: PanProvider {
     private var _accessTokenExpiresAt: Date = .distantPast
     private var _driveId: String = ""
     private var _resourceDriveId: String = ""
+    private var _domainId: String = ""
     private var _accountName: String = ""
     private var _avatarUrl: String = ""
     private var _userId: String = ""
@@ -84,10 +158,28 @@ public final class AliyunClient: PanProvider {
     private var _deviceSessionExpiresAt: Date = .distantPast
     private var _lastError: String = ""
     private var _lastSaveError: String = ""
+    private var _loginState: PanLoginState = .unknown
+    private var _rootFolderCacheName: String = ""
+    private var _rootFolderCacheId: String = ""
     private var shareTokens: [String: String] = [:]
-    private var tokenRefreshTask: Task<Void, Error>?
 
     public var onTokenRotated: ((String, String, String) -> Void)?
+
+    private static let callbackLock = NSLock()
+    private static var _tokenRenewed: (@Sendable (String, String) -> Void)?
+    private static var _deviceIdentityCreated: (@Sendable (String, String) -> Void)?
+
+    /// Process-wide callback invoked `(oldRefreshToken, newRefreshToken)` when a refresh token rotates.
+    public static var tokenRenewed: (@Sendable (String, String) -> Void)? {
+        get { callbackLock.withLock { _tokenRenewed } }
+        set { callbackLock.withLock { _tokenRenewed = newValue } }
+    }
+
+    /// Process-wide callback invoked `(deviceId, privateKey)` when a new secp256k1 device identity is generated.
+    public static var deviceIdentityCreated: (@Sendable (String, String) -> Void)? {
+        get { callbackLock.withLock { _deviceIdentityCreated } }
+        set { callbackLock.withLock { _deviceIdentityCreated = newValue } }
+    }
 
     public init(
         refreshToken: String = "",
@@ -146,13 +238,27 @@ public final class AliyunClient: PanProvider {
     }
 
     public var accountName: String { lock.withLock { _accountName } }
+    public var accountId: String { userId }
+    public var domainId: String { lock.withLock { _domainId } }
+    public var loginState: PanLoginState { lock.withLock { _loginState } }
     public var avatarUrl: String { lock.withLock { _avatarUrl } }
     public var lastError: String { lock.withLock { _lastError } }
+    public var lastSaveError: String { lock.withLock { _lastSaveError } }
     public var refreshToken: String { lock.withLock { _refreshToken } }
     public var accessToken: String { lock.withLock { _accessToken } }
     public var deviceId: String { lock.withLock { _deviceId } }
     public var devicePrivateKey: String { lock.withLock { _devicePrivateKey } }
     public var userId: String { lock.withLock { _userId } }
+    public var isShortLivedOnly: Bool {
+        lock.withLock { _refreshToken.isEmpty && !_webAccessToken.isEmpty }
+    }
+
+    private func invalidateRootFolderCache() {
+        lock.withLock {
+            _rootFolderCacheName = ""
+            _rootFolderCacheId = ""
+        }
+    }
 
     private var ownDriveId: String {
         lock.withLock { !_resourceDriveId.isEmpty ? _resourceDriveId : _driveId }
@@ -168,6 +274,20 @@ public final class AliyunClient: PanProvider {
 
     // MARK: - Single-flight OAuth Token Refresh
 
+    /// Attempts pure-HTTP renewal via `refresh_token` without opening a WebView or registering a new web device.
+    public func trySilentRefresh() async -> Bool {
+        let rt = lock.withLock { _refreshToken }
+        guard !rt.isEmpty else { return false }
+        do {
+            try await ensureAccessToken()
+            return !accessToken.isEmpty
+        } catch is CancellationError {
+            return false
+        } catch {
+            return false
+        }
+    }
+
     public func ensureAccessToken() async throws {
         let valid: Bool = lock.withLock {
             !_accessToken.isEmpty && Date() < _accessTokenExpiresAt
@@ -177,32 +297,37 @@ public final class AliyunClient: PanProvider {
         let (rt, webAt) = lock.withLock { (_refreshToken, _webAccessToken) }
         if rt.isEmpty {
             if !webAt.isEmpty {
-                throw PanApiError("阿里云盘登录已过期：网页只提供了短期令牌（无 refresh_token），请重新登录。")
+                throw PanApiError("阿里云盘登录已过期：网页只提供了短期令牌（无 refresh_token），请重新登录。", code: "LOGIN_EXPIRED", httpStatus: 401)
             }
-            throw PanApiError("阿里云盘未登录：缺少 refresh_token。")
+            throw PanApiError("阿里云盘未登录：缺少 refresh_token。", code: "LOGIN_REQUIRED", httpStatus: 401)
         }
 
-        let task: Task<Void, Error> = lock.withLock {
-            if let existing = tokenRefreshTask { return existing }
-            let t = Task<Void, Error> { [weak self] in
-                guard let self else { return }
-                defer { self.lock.withLock { self.tokenRefreshTask = nil } }
-                try await self.performTokenRefresh()
-            }
-            tokenRefreshTask = t
-            return t
+        let outcome = try await AliyunRefreshCoordinator.shared.refresh(
+            oldRefreshToken: rt,
+            authBase: authBase
+        ) { [self] in
+            try await self.executeTokenRefreshRequest(oldRefreshToken: rt)
         }
-        try await task.value
+
+        let (finalRt, finalDev, finalKey, rotatedChanged): (String, String, String, Bool) = lock.withLock {
+            _accessToken = outcome.accessToken
+            let changed = !outcome.refreshToken.isEmpty && outcome.refreshToken != rt
+            if !outcome.refreshToken.isEmpty { _refreshToken = outcome.refreshToken }
+            if !outcome.driveId.isEmpty { _driveId = outcome.driveId }
+            _accessTokenExpiresAt = outcome.expiresAt
+            return (_refreshToken, _deviceId, _devicePrivateKey, changed)
+        }
+        if rotatedChanged {
+            onTokenRotated?(finalRt, finalDev, finalKey)
+            Self.tokenRenewed?(rt, finalRt)
+        }
     }
 
-    private func performTokenRefresh() async throws {
-        let (alreadyValid, rt) = lock.withLock {
-            (!_accessToken.isEmpty && Date() < _accessTokenExpiresAt, _refreshToken)
-        }
-        if alreadyValid { return }
-
+    private func executeTokenRefreshRequest(oldRefreshToken rt: String) async throws -> AliyunRefreshCoordinator.RefreshResult {
         var res: Any? = nil
         var lastErr: String? = nil
+        var lastCode: String? = nil
+        var lastStatus: Int? = nil
 
         // 1) New web OAuth endpoint
         do {
@@ -215,6 +340,10 @@ public final class AliyunClient: PanProvider {
             if let at = PanJson.asString(PanJson.get(r, "access_token")), !at.isEmpty {
                 res = r
             }
+        } catch let apiErr as PanApiError {
+            lastErr = apiErr.message
+            lastCode = apiErr.code
+            lastStatus = apiErr.httpStatus
         } catch {
             lastErr = error.localizedDescription
         }
@@ -230,6 +359,10 @@ public final class AliyunClient: PanProvider {
                 if let at = PanJson.asString(PanJson.get(r, "access_token")), !at.isEmpty {
                     res = r
                 }
+            } catch let apiErr as PanApiError {
+                lastErr = apiErr.message
+                lastCode = apiErr.code ?? lastCode
+                lastStatus = apiErr.httpStatus ?? lastStatus
             } catch {
                 lastErr = error.localizedDescription
             }
@@ -237,24 +370,22 @@ public final class AliyunClient: PanProvider {
 
         guard let res, let newAccess = PanJson.asString(PanJson.get(res, "access_token")), !newAccess.isEmpty else {
             let msg = lastErr ?? "换 token 请求失败"
-            throw PanApiError("阿里云盘刷新登录态失败：\(msg)（refresh_token 可能已过期，需重新登录）。")
+            let errCode = PanJson.asString(PanJson.get(res, "code"))
+                ?? PanJson.asString(PanJson.get(res, "error"))
+                ?? lastCode
+            throw PanApiError("阿里云盘刷新登录态失败：\(msg)（refresh_token 可能已过期，需重新登录）。", code: errCode, httpStatus: lastStatus)
         }
 
         let rotated = PanJson.asString(PanJson.get(res, "refresh_token")) ?? ""
         let driveId = PanJson.asString(PanJson.get(res, "default_drive_id")) ?? ""
         let expiresIn = PanJson.asInt64(PanJson.get(res, "expires_in"))
         let exp = expiresIn > 300 ? Date().addingTimeInterval(TimeInterval(expiresIn - 300)) : Date().addingTimeInterval(60)
-
-        let (finalRt, finalDev, finalKey): (String, String, String) = lock.withLock {
-            _accessToken = newAccess
-            if !rotated.isEmpty { _refreshToken = rotated }
-            if !driveId.isEmpty { _driveId = driveId }
-            _accessTokenExpiresAt = exp
-            return (_refreshToken, _deviceId, _devicePrivateKey)
-        }
-        if !rotated.isEmpty {
-            onTokenRotated?(finalRt, finalDev, finalKey)
-        }
+        return AliyunRefreshCoordinator.RefreshResult(
+            accessToken: newAccess,
+            refreshToken: rotated.isEmpty ? rt : rotated,
+            driveId: driveId,
+            expiresAt: exp
+        )
     }
 
     // MARK: - Device Session (secp256k1)
@@ -268,11 +399,21 @@ public final class AliyunClient: PanProvider {
         try await ensureAccessToken()
 
         var (privKey, devId, uid, at) = lock.withLock { (_devicePrivateKey, _deviceId, _userId, _accessToken) }
-        if privKey.isEmpty { privKey = AliyunSignature.newPrivateKeyHex() }
-        if devId.isEmpty { devId = Self.newHexId() }
+        var identityCreated = false
+        if privKey.isEmpty {
+            privKey = AliyunSignature.newPrivateKeyHex()
+            identityCreated = true
+        }
+        if devId.isEmpty {
+            devId = Self.newHexId()
+            identityCreated = true
+        }
         lock.withLock {
             _devicePrivateKey = privKey
             _deviceId = devId
+        }
+        if identityCreated {
+            Self.deviceIdentityCreated?(devId, privKey)
         }
 
         if uid.isEmpty {
@@ -282,9 +423,11 @@ public final class AliyunClient: PanProvider {
                 throw PanApiError("阿里云盘未返回账号标识（user_id），无法建立设备会话。")
             }
             let did = PanJson.asString(PanJson.get(me, "default_drive_id")) ?? ""
+            let dom = PanJson.asString(PanJson.get(me, "domain_id")) ?? ""
             lock.withLock {
                 _userId = uid
                 if !did.isEmpty { _driveId = did }
+                if !dom.isEmpty { _domainId = dom }
             }
         }
 
@@ -304,7 +447,11 @@ public final class AliyunClient: PanProvider {
         )
         guard PanJson.asBool(PanJson.get(res, "result")) else {
             let msg = PanJson.asString(PanJson.get(res, "message")) ?? "服务端未返回 result=true"
-            throw PanApiError("阿里云盘设备会话创建失败：\(msg)")
+            let code = PanJson.asString(PanJson.get(res, "code")) ?? ""
+            if Self.isDeviceLimitError(code: code, message: msg) {
+                throw PanApiError(Self.deviceLimitUserMessage, code: code)
+            }
+            throw PanApiError("阿里云盘设备会话创建失败：\(msg)", code: code.isEmpty ? nil : code)
         }
 
         let finalRt = lock.withLock { () -> String in
@@ -318,14 +465,19 @@ public final class AliyunClient: PanProvider {
     // MARK: - Validate & Account
 
     public func validate() async -> (ok: Bool, nick: String) {
+        lock.withLock { _loginState = .unknown }
         do {
             try await ensureAccessToken()
             let at = lock.withLock { _accessToken }
             let res = try await postJson(url: apiBase + "/v2/user/get", body: [:], accessToken: at)
             let nick = PanJson.asString(PanJson.get(res, "nick_name")) ?? PanJson.asString(PanJson.get(res, "name")) ?? ""
-            let avatar = PanJson.asString(PanJson.get(res, "avatar")) ?? PanJson.asString(PanJson.get(res, "avatar_url")) ?? ""
+            let avatar = PanJson.asString(PanJson.get(res, "avatar"))
+                ?? PanJson.asString(PanJson.get(res, "avatar_url"))
+                ?? PanJson.asString(PanJson.get(res, "avatarUrl"))
+                ?? PanJson.asString(PanJson.get(res, "icon")) ?? ""
             let uid = PanJson.asString(PanJson.get(res, "user_id")) ?? ""
             let did = PanJson.asString(PanJson.get(res, "default_drive_id")) ?? ""
+            let dom = PanJson.asString(PanJson.get(res, "domain_id")) ?? ""
             var rid = PanJson.asString(PanJson.get(res, "resource_drive_id")) ?? ""
 
             if rid.isEmpty {
@@ -341,14 +493,20 @@ public final class AliyunClient: PanProvider {
                 _avatarUrl = avatar
                 if !uid.isEmpty { _userId = uid }
                 if !did.isEmpty { _driveId = did }
+                if !dom.isEmpty { _domainId = dom }
                 if !rid.isEmpty { _resourceDriveId = rid }
                 _lastError = ""
+                _loginState = .valid
             }
 
             try? await ensureDeviceSession()
             return (true, accountName)
         } catch {
-            lock.withLock { _lastError = error.localizedDescription }
+            let verdict = PanLoginClassifier.classify(error: error)
+            lock.withLock {
+                _lastError = error.localizedDescription
+                _loginState = verdict.state
+            }
             return (false, "")
         }
     }
@@ -379,25 +537,45 @@ public final class AliyunClient: PanProvider {
 
     public func getShareToken(shareId: String, passcode: String) async throws -> String {
         guard !shareId.isEmpty else { throw PanApiError("阿里云盘分享 ID 为空。") }
-        if let cached = lock.withLock({ shareTokens[shareId] }), !cached.isEmpty {
+        let cacheKey = "\(shareId)|\(passcode)"
+        if let cached = lock.withLock({ shareTokens[cacheKey] }), !cached.isEmpty {
             return cached
         }
-        let res = try await postJson(
-            url: apiBase + "/v2/share_link/get_share_token",
-            body: ["share_id": shareId, "share_pwd": passcode]
-        )
+        let res: Any?
+        do {
+            res = try await postJson(
+                url: apiBase + "/v2/share_link/get_share_token",
+                body: ["share_id": shareId, "share_pwd": passcode]
+            )
+        } catch let err as PanApiError {
+            let lowCode = (err.code ?? "").lowercased()
+            let lowMsg = err.message.lowercased()
+            if lowCode.contains("sharepwd") || lowCode.contains("password")
+                || ShareProbeClassifier.looksPasscodeWrong(err.message)
+                || ShareProbeClassifier.looksPasscodeRequired(err.message)
+                || lowMsg.contains("share_pwd") || lowMsg.contains("password") || err.message.contains("密码") || err.message.contains("提取码") {
+                let wrong = !passcode.isEmpty || ShareProbeClassifier.looksPasscodeWrong(err.message)
+                throw PasscodeRequiredError(wrong ? "提取码不正确" : "该阿里云盘分享需要提取码", isWrongPasscode: wrong)
+            }
+            throw err
+        }
         guard let token = PanJson.asString(PanJson.get(res, "share_token")), !token.isEmpty else {
             let msg = PanJson.asString(PanJson.get(res, "message")) ?? "未返回 share_token"
             let code = PanJson.asString(PanJson.get(res, "code")) ?? ""
-            var hint = ""
-            if code.lowercased().contains("notfound.sharelink") {
-                hint = "（分享链接已失效或被取消）"
-            } else if msg.lowercased().contains("password") || msg.contains("密码") {
-                hint = "（提取码不正确）"
+            let lowCode = code.lowercased()
+            let lowMsg = msg.lowercased()
+            if lowCode.contains("sharepwd") || lowCode.contains("password")
+                || lowMsg.contains("password") || msg.contains("密码") || msg.contains("提取码") {
+                let wrong = !passcode.isEmpty || ShareProbeClassifier.looksPasscodeWrong(msg)
+                throw PasscodeRequiredError(wrong ? "提取码不正确" : "该阿里云盘分享需要提取码", isWrongPasscode: wrong)
             }
-            throw PanApiError("阿里云盘获取分享凭证失败：\(msg)\(hint)", code: code)
+            var hint = ""
+            if lowCode.contains("notfound.sharelink") {
+                hint = "（分享链接已失效或被取消）"
+            }
+            throw PanApiError("阿里云盘获取分享凭证失败：\(msg)\(hint)", code: code.isEmpty ? nil : code)
         }
-        lock.withLock { shareTokens[shareId] = token }
+        lock.withLock { shareTokens[cacheKey] = token }
         return token
     }
 
@@ -437,24 +615,20 @@ public final class AliyunClient: PanProvider {
 
     public func probeShare(shareRef: PanShareRef) async -> ShareProbeResult {
         guard !shareRef.shareId.isEmpty else {
-            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空")
+            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空", reasonKind: .temporarilyUnavailable)
         }
         do {
             let token = try await getShareToken(shareId: shareRef.shareId, passcode: shareRef.passcode)
-            return token.isEmpty
-                ? ShareProbeResult(status: .invalid, reason: "链接已失效，或提取码不对")
-                : ShareProbeResult(status: .alive)
-        } catch let err as PanApiError {
-            let m = err.message
-            if m.contains("提取码") || m.contains("密码") || m.lowercased().contains("password") {
-                return ShareProbeResult(status: .invalid, reason: "提取码不对")
+            if token.isEmpty {
+                return ShareProbeResult(
+                    status: .unknown,
+                    reason: "阿里云盘暂时判断不了（换不到分享凭证），过会儿再试",
+                    reasonKind: .temporarilyUnavailable
+                )
             }
-            if m.contains("失效") || m.contains("取消") || m.contains("不存在") || err.code != nil {
-                return ShareProbeResult(status: .invalid, reason: "链接已失效")
-            }
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeResult(status: .alive, reason: "", reasonKind: .none)
         } catch {
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeClassifier.from(error: error)
         }
     }
 
@@ -469,56 +643,92 @@ public final class AliyunClient: PanProvider {
         var lastErr: String?
 
         for f in files {
-            var url: String? = nil
+            // Hoist storedFolder outside do/catch so errors or cancellations never leak temp folders.
             var storedFolder: String? = nil
-            var fallbackRes: Any? = nil
+            var verifiedFileId: String? = nil
+            do {
+                var url: String? = nil
+                var fallbackRes: Any? = nil
 
-            // 1) Unless explicitly forced transferFree, try transfer-then-own-link first (reliable)
-            if !transferFree {
-                let saved = await saveShareFile(shareRef: shareRef, file: f, shareToken: shareToken)
-                url = saved.url
-                storedFolder = saved.folderId
-            }
-
-            // 2) Fallback: direct share link endpoint (no drive_id!)
-            if url == nil || url!.isEmpty {
-                let body: [String: Any] = [
-                    "share_id": shareRef.shareId,
-                    "file_id": f.fid,
-                    "expire_sec": AliyunConstants.downloadUrlExpireSec,
-                ]
-                if let r = try? await postJson(
-                    url: apiBase + "/v2/file/get_share_link_download_url",
-                    body: body,
-                    shareToken: shareToken
-                ) {
-                    fallbackRes = r
-                    url = PanJson.asString(PanJson.get(r, "url")) ?? PanJson.asString(PanJson.get(r, "download_url"))
+                // 1) Unless explicitly forced transferFree, try transfer-then-own-link first (reliable)
+                if !transferFree {
+                    let saved = try await saveShareFile(shareRef: shareRef, file: f, shareToken: shareToken)
+                    url = saved.url
+                    storedFolder = saved.folderId
+                    verifiedFileId = saved.fileId
                 }
-            }
 
-            guard let finalUrl = url, !finalUrl.isEmpty else {
+                // 2) Fallback: direct share link endpoint (no drive_id!)
+                if url == nil || url!.isEmpty {
+                    if let sf = storedFolder {
+                        let client = self
+                        await Task.detached(priority: .utility) {
+                            await client.cleanupStored(ids: [sf])
+                        }.value
+                        storedFolder = nil
+                        verifiedFileId = nil
+                    }
+                    let body: [String: Any] = [
+                        "share_id": shareRef.shareId,
+                        "file_id": f.fid,
+                        "expire_sec": AliyunConstants.downloadUrlExpireSec,
+                    ]
+                    if let r = try? await postJson(
+                        url: apiBase + "/v2/file/get_share_link_download_url",
+                        body: body,
+                        shareToken: shareToken
+                    ) {
+                        fallbackRes = r
+                        url = Self.pickDownloadUrl(r) ?? PanJson.asString(PanJson.get(r, "download_url"))
+                    }
+                }
+
+                guard let finalUrl = url, !finalUrl.isEmpty else {
+                    if let sf = storedFolder {
+                        let client = self
+                        await Task.detached(priority: .utility) {
+                            await client.cleanupStored(ids: [sf])
+                        }.value
+                    }
+                    let saveErr = lock.withLock { _lastSaveError }
+                    let msg = saveErr.isEmpty ? "未返回下载地址" : saveErr
+                    lastErr = "「\(f.name)」取直链失败：\(msg)"
+                    continue
+                }
+
+                // Aliyun content_hash is SHA-1 (never assign to md5!)
+                let sha1 = (f.sha1?.isEmpty == false) ? f.sha1 : PanJson.asString(PanJson.get(fallbackRes, "content_hash"))
+                let hasFolder = (storedFolder != nil && !(storedFolder?.isEmpty ?? true))
+                results.append(DownloadLink(
+                    fid: f.fid,
+                    downloadUrl: finalUrl,
+                    name: f.name.isEmpty ? (PanJson.asString(PanJson.get(fallbackRes, "name")) ?? f.fid) : f.name,
+                    size: f.size > 0 ? f.size : PanJson.asInt64(PanJson.get(fallbackRes, "size")),
+                    md5: f.md5,
+                    sha1: sha1,
+                    sha256: f.sha256,
+                    storedId: storedFolder,
+                    storedFileId: verifiedFileId,
+                    storedIdIsFolder: hasFolder,
+                    urlExpiresUnix: LinkQuality.expiresUnix(finalUrl)
+                ))
+            } catch is CancellationError {
                 if let sf = storedFolder {
-                    await cleanupStored(ids: [sf])
+                    let client = self
+                    Task.detached(priority: .utility) {
+                        await client.cleanupStored(ids: [sf])
+                    }
                 }
-                let saveErr = lock.withLock { _lastSaveError }
-                let msg = saveErr.isEmpty ? "未返回下载地址" : saveErr
-                lastErr = "「\(f.name)」取直链失败：\(msg)"
-                continue
+                throw CancellationError()
+            } catch {
+                if let sf = storedFolder {
+                    let client = self
+                    await Task.detached(priority: .utility) {
+                        await client.cleanupStored(ids: [sf])
+                    }.value
+                }
+                lastErr = "「\(f.name)」取直链失败：\(error.localizedDescription)"
             }
-
-            // Aliyun content_hash is SHA-1 (never assign to md5!)
-            let sha1 = (f.sha1?.isEmpty == false) ? f.sha1 : PanJson.asString(PanJson.get(fallbackRes, "content_hash"))
-            results.append(DownloadLink(
-                fid: f.fid,
-                downloadUrl: finalUrl,
-                name: f.name.isEmpty ? (PanJson.asString(PanJson.get(fallbackRes, "name")) ?? f.fid) : f.name,
-                size: f.size > 0 ? f.size : PanJson.asInt64(PanJson.get(fallbackRes, "size")),
-                md5: f.md5,
-                sha1: sha1,
-                sha256: f.sha256,
-                storedId: storedFolder
-            ))
         }
 
         if results.isEmpty, let lastErr {
@@ -531,7 +741,7 @@ public final class AliyunClient: PanProvider {
         shareRef: PanShareRef,
         file: PanFileEntry,
         shareToken: String
-    ) async -> (url: String?, folderId: String?) {
+    ) async throws -> (url: String?, folderId: String?, fileId: String?) {
         var folderId: String? = nil
         lock.withLock { _lastSaveError = "" }
         do {
@@ -559,10 +769,19 @@ public final class AliyunClient: PanProvider {
                 signature: sig
             )
             guard let fid = PanJson.asString(PanJson.get(mkRes, "file_id")), !fid.isEmpty else {
-                lock.withLock { _lastSaveError = "阿里建临时目录失败" }
-                return (nil, nil)
+                let errMsg = "阿里建临时目录失败"
+                lock.withLock { _lastSaveError = errMsg }
+                return (nil, nil, nil)
             }
             folderId = fid
+
+            // Snapshot existing file IDs before copy so we strictly verify a newly appeared entry.
+            var beforeIds = Set<String>()
+            if let beforeEntries = try? await listOwnDir(parentId: fid) {
+                for e in beforeEntries where !e.isDir && !e.fid.isEmpty {
+                    beforeIds.insert(e.fid)
+                }
+            }
 
             let cpBody: [String: Any] = [
                 "share_id": shareRef.shareId,
@@ -574,45 +793,168 @@ public final class AliyunClient: PanProvider {
             let cpRes = try await postBatch(innerPath: AliyunConstants.fileCopyPath, innerBody: cpBody, shareToken: shareToken)
             let savedId = PanJson.asString(PanJson.get(cpRes, "file_id")) ?? ""
 
+            // Adaptive polling: 120ms -> 240ms -> 480ms -> 960ms -> 1000ms (up to 15s total).
             var finalId = ""
-            for attempt in 0..<15 where finalId.isEmpty {
-                if attempt > 0 { try await Task.sleep(nanoseconds: 1_000_000_000) }
+            var pollDelayMs: UInt64 = 120
+            var firstPoll = true
+            let pollStart = Date()
+            while finalId.isEmpty && Date().timeIntervalSince(pollStart) < 15.0 {
+                try Task.checkCancellation()
+                if !firstPoll {
+                    try await Task.sleep(nanoseconds: pollDelayMs * 1_000_000)
+                }
+                firstPoll = false
+
                 let entries = try await listOwnDir(parentId: fid)
                 for e in entries where !e.isDir {
-                    if !savedId.isEmpty && e.fid == savedId { finalId = e.fid; break }
-                    if savedId.isEmpty && e.name == file.name { finalId = e.fid; break }
+                    if !beforeIds.isEmpty && beforeIds.contains(e.fid) { continue }
+                    if !savedId.isEmpty && e.fid == savedId {
+                        finalId = e.fid
+                        break
+                    }
+                    if e.name == file.name {
+                        finalId = e.fid
+                        break
+                    }
                 }
-                if finalId.isEmpty, let firstFile = entries.first(where: { !$0.isDir }) {
-                    finalId = firstFile.fid
-                }
-            }
-            guard !finalId.isEmpty else {
-                lock.withLock { _lastSaveError = "阿里转存后未在临时目录找到文件" }
-                return (nil, folderId)
+                pollDelayMs = Self.nextPollDelayMs(pollDelayMs)
             }
 
-            let dlRes = try await postJson(
-                url: apiBase + AliyunConstants.ownDownloadUrlPath,
-                body: [
-                    "drive_id": drive,
-                    "file_id": finalId,
-                    "expire_sec": AliyunConstants.downloadUrlExpireSec,
-                ],
-                accessToken: at,
-                deviceId: dev,
-                signature: sig
-            )
-            let url = PanJson.asString(PanJson.get(dlRes, "url"))
-            return (url, folderId)
+            // Final strict verification pass (never silently pick an unrelated file).
+            if finalId.isEmpty {
+                let entries = try await listOwnDir(parentId: fid)
+                var freshMatchId = ""
+                var freshCount = 0
+                for e in entries where !e.isDir {
+                    if !beforeIds.isEmpty && beforeIds.contains(e.fid) { continue }
+                    freshCount += 1
+                    if (!savedId.isEmpty && e.fid == savedId) || e.name == file.name {
+                        freshMatchId = e.fid
+                        break
+                    }
+                }
+                if !freshMatchId.isEmpty {
+                    finalId = freshMatchId
+                } else {
+                    let errMsg = "阿里转存未生效：中转目录里没有出现与源文件同名的新文件（share_id \(shareRef.shareId)，源 file_id \(file.fid)，目录新增 \(freshCount) 个）"
+                    lock.withLock { _lastSaveError = errMsg }
+                    return (nil, folderId, nil)
+                }
+            }
+
+            let url = await fetchOwnDownloadUrl(fileId: finalId)
+            return (url, folderId, finalId)
+        } catch is CancellationError {
+            if let sf = folderId {
+                let client = self
+                Task.detached(priority: .utility) {
+                    await client.cleanupStored(ids: [sf])
+                }
+            }
+            throw CancellationError()
         } catch {
             lock.withLock { _lastSaveError = "阿里转存异常：\(error.localizedDescription)" }
-            return (nil, folderId)
+            invalidateRootFolderCache()
+            return (nil, folderId, nil)
         }
     }
 
+    /// Adaptive polling progression: 120 -> 240 -> 480 -> 960 -> 1000ms.
+    public static func nextPollDelayMs(_ current: UInt64) -> UInt64 {
+        if current == 0 { return 120 }
+        return current < 1000 ? min(current * 2, 1000) : 1000
+    }
+
+    /// Extracts direct download URL in strict priority order: `cdn_url` > `url` > `internal_url`.
+    public static func pickDownloadUrl(_ res: Any?) -> String? {
+        if let cdn = PanJson.asString(PanJson.get(res, "cdn_url")), !cdn.isEmpty { return cdn }
+        if let url = PanJson.asString(PanJson.get(res, "url")), !url.isEmpty { return url }
+        if let internalUrl = PanJson.asString(PanJson.get(res, "internal_url")), !internalUrl.isEmpty { return internalUrl }
+        return nil
+    }
+
+    /// 3-tier own-drive download URL resolution:
+    /// 1) `POST \(apiBase)/v2/file/get_download_url`
+    /// 2) If `domainId` non-empty: `POST https://\(domainId).api.aliyunpds.com/v2/file/get_download_url`
+    /// 3) OpenAPI fallback: `POST https://openapi.alipan.com/adrive/v1.0/openFile/getDownloadUrl`
+    public func fetchOwnDownloadUrl(fileId: String) async -> String? {
+        guard let drive = try? requireOwnDriveId() else { return nil }
+        let (at, dev, sig, dom) = lock.withLock { (_accessToken, _deviceId, _deviceSignature, _domainId) }
+        let body: [String: Any] = [
+            "drive_id": drive,
+            "file_id": fileId,
+            "expire_sec": AliyunConstants.downloadUrlExpireSec,
+        ]
+        var lastErr: String? = nil
+
+        // Tier 1: primary API endpoint
+        do {
+            let res = try await postJson(
+                url: apiBase + AliyunConstants.ownDownloadUrlPath,
+                body: body,
+                accessToken: at,
+                deviceId: dev.isEmpty ? nil : dev,
+                signature: sig.isEmpty ? nil : sig
+            )
+            if let url = Self.pickDownloadUrl(res), !url.isEmpty { return url }
+            lastErr = PanJson.asString(PanJson.get(res, "message"))
+        } catch {
+            lastErr = error.localizedDescription
+        }
+
+        // Tier 2: regional PDS endpoint (when domain_id is known)
+        if !dom.isEmpty {
+            do {
+                let pdsUrl = "https://\(dom).api.aliyunpds.com/v2/file/get_download_url"
+                let res = try await postJson(
+                    url: pdsUrl,
+                    body: body,
+                    accessToken: at,
+                    deviceId: dev.isEmpty ? nil : dev,
+                    signature: sig.isEmpty ? nil : sig
+                )
+                if let url = Self.pickDownloadUrl(res), !url.isEmpty { return url }
+                lastErr = lastErr ?? PanJson.asString(PanJson.get(res, "message"))
+            } catch {
+                lastErr = lastErr ?? error.localizedDescription
+            }
+        }
+
+        // Tier 3: OpenAPI fallback
+        do {
+            let res = try await postJson(
+                url: AliyunConstants.openApiDownloadUrl,
+                body: body,
+                accessToken: at,
+                deviceId: dev.isEmpty ? nil : dev,
+                signature: sig.isEmpty ? nil : sig
+            )
+            if let url = Self.pickDownloadUrl(res), !url.isEmpty { return url }
+            lastErr = lastErr ?? PanJson.asString(PanJson.get(res, "message"))
+        } catch {
+            lastErr = lastErr ?? error.localizedDescription
+        }
+
+        lock.withLock {
+            _lastSaveError = "阿里三种取链接口都没返回直链（主接口/PDS/OpenAPI；file_id \(fileId)）：\(lastErr ?? "空响应")"
+        }
+        return nil
+    }
+
     private func ensureRootFolder(name: String, driveId: String) async throws -> String {
+        if let cached: String = lock.withLock({
+            (_rootFolderCacheName == name && !_rootFolderCacheId.isEmpty) ? _rootFolderCacheId : nil
+        }) {
+            return cached
+        }
         let (at, dev, sig) = lock.withLock { (_accessToken, _deviceId, _deviceSignature) }
-        if let existing = await findRootFolder(name: name, driveId: driveId) { return existing }
+        if let existing = await findRootFolder(name: name, driveId: driveId) {
+            lock.withLock {
+                _rootFolderCacheName = name
+                _rootFolderCacheId = existing
+            }
+            return existing
+        }
         let mkRes = try await postJson(
             url: apiBase + AliyunConstants.fileCreatePath,
             body: [
@@ -626,8 +968,20 @@ public final class AliyunClient: PanProvider {
             deviceId: dev,
             signature: sig
         )
-        if let fid = PanJson.asString(PanJson.get(mkRes, "file_id")), !fid.isEmpty { return fid }
-        if let found = await findRootFolder(name: name, driveId: driveId) { return found }
+        if let fid = PanJson.asString(PanJson.get(mkRes, "file_id")), !fid.isEmpty {
+            lock.withLock {
+                _rootFolderCacheName = name
+                _rootFolderCacheId = fid
+            }
+            return fid
+        }
+        if let found = await findRootFolder(name: name, driveId: driveId) {
+            lock.withLock {
+                _rootFolderCacheName = name
+                _rootFolderCacheId = found
+            }
+            return found
+        }
         throw PanApiError("无法创建 GeZi 中转目录")
     }
 
@@ -740,23 +1094,14 @@ public final class AliyunClient: PanProvider {
     public func getOwnDownloadLinks(files: [PanFileEntry]) async throws -> [DownloadLink] {
         guard !files.isEmpty else { return [] }
         try await ensureAccessToken()
-        let drive = try requireOwnDriveId()
-        let (at, dev, sig) = lock.withLock { (_accessToken, _deviceId, _deviceSignature) }
+        if ownDriveId.isEmpty {
+            _ = await validate()
+        }
+        _ = try requireOwnDriveId()
 
         var links: [DownloadLink] = []
         for f in files {
-            let res = try await postJson(
-                url: apiBase + AliyunConstants.ownDownloadUrlPath,
-                body: [
-                    "drive_id": drive,
-                    "file_id": f.fid,
-                    "expire_sec": AliyunConstants.downloadUrlExpireSec,
-                ],
-                accessToken: at,
-                deviceId: dev.isEmpty ? nil : dev,
-                signature: sig.isEmpty ? nil : sig
-            )
-            guard let url = PanJson.asString(PanJson.get(res, "url")), !url.isEmpty else { continue }
+            guard let url = await fetchOwnDownloadUrl(fileId: f.fid), !url.isEmpty else { continue }
             links.append(DownloadLink(
                 fid: f.fid,
                 downloadUrl: url,
@@ -764,7 +1109,8 @@ public final class AliyunClient: PanProvider {
                 size: f.size,
                 md5: f.md5,
                 sha1: f.sha1,
-                sha256: f.sha256
+                sha256: f.sha256,
+                urlExpiresUnix: LinkQuality.expiresUnix(url)
             ))
         }
         return links
@@ -802,6 +1148,57 @@ public final class AliyunClient: PanProvider {
         } catch {
             lock.withLock { _lastError = "清理转存临时文件失败：\(error.localizedDescription)" }
         }
+    }
+
+    /// Cleans all entries inside the `GeZi` transit folder.
+    public func cleanupTransferFolder() async throws -> Int {
+        guard isLoggedIn else { return 0 }
+        try await ensureAccessToken()
+        if ownDriveId.isEmpty {
+            _ = await validate()
+        }
+        let drive = try requireOwnDriveId()
+        try? await ensureDeviceSession()
+        guard let geziId = await findRootFolder(name: AliyunConstants.transitFolderName, driveId: drive),
+              !geziId.isEmpty else {
+            return 0
+        }
+        let entries = try await listOwnDir(parentId: geziId)
+        let ids = entries.map(\.fid).filter { !$0.isEmpty && $0 != "root" }
+        guard !ids.isEmpty else { return 0 }
+        try await deleteFiles(ids: ids)
+        return ids.count
+    }
+
+    /// Removes legacy root-level temporary folders prefixed with `GeZi临时转存_`.
+    public func purgeLegacyTempFolders() async -> Int {
+        guard isLoggedIn else { return 0 }
+        do {
+            let rootEntries = try await listOwnDir(parentId: "root")
+            let legacyIds = rootEntries
+                .filter { $0.isDir && $0.name.hasPrefix(PanTempFolderConstants.legacyPrefix) && !$0.fid.isEmpty }
+                .map(\.fid)
+            guard !legacyIds.isEmpty else { return 0 }
+            try await deleteFiles(ids: legacyIds)
+            return legacyIds.count
+        } catch {
+            return 0
+        }
+    }
+
+    public static let deviceLimitUserMessage = "阿里云盘已达登录设备上限，请在官方 App 或网页端移除旧设备后重试"
+
+    public static func isDeviceLimitError(code: String, message: String) -> Bool {
+        let lowCode = code.lowercased()
+        let lowMsg = message.lowercased()
+        return lowCode.contains("devicesessionsignatureinvalid")
+            || lowCode.contains("userdeviceoffline")
+            || lowCode.contains("maxdevice")
+            || lowMsg.contains("devicesessionsignatureinvalid")
+            || lowMsg.contains("userdeviceoffline")
+            || lowMsg.contains("maxdevice")
+            || message.contains("设备数量")
+            || message.contains("设备上限")
     }
 
     // MARK: - HTTP Core
@@ -883,6 +1280,9 @@ public final class AliyunClient: PanProvider {
                 }
                 if retriable {
                     throw PanApiError("阿里云盘限流（\(ecode)）：\(emsg.isEmpty ? "请求过于频繁" : emsg)", code: ecode, httpStatus: status)
+                }
+                if Self.isDeviceLimitError(code: ecode, message: emsg) {
+                    throw PanApiError(Self.deviceLimitUserMessage, code: ecode, httpStatus: status)
                 }
                 if !emsg.isEmpty {
                     throw PanApiError("阿里云盘返回错误（\(ecode)）：\(emsg)", code: ecode, httpStatus: status)

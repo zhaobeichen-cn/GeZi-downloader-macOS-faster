@@ -36,7 +36,7 @@ public struct VerificationOutcome: Equatable, Sendable {
     }
 }
 
-/// Fast & Strict post-download integrity verifier.
+/// Fast & Strict post-download integrity verifier with cooperative cancellation and non-destructive mismatch reporting.
 ///
 /// - Fast mode (default, millisecond-level): verifies triple structural invariants
 ///   (all chunks full + contiguous coverage `[0, total-1]` + exact on-disk file length).
@@ -57,6 +57,10 @@ public enum IntegrityVerifier {
         sampleHeaders: [String: String] = [:],
         useSystemProxy: Bool = false
     ) async -> VerificationOutcome {
+        if Task.isCancelled {
+            return VerificationOutcome(status: .skipped, detail: "校验已取消（文件已保留）")
+        }
+
         // 1) Triple structural check (always enforced)
         if expectedTotalBytes > 0 {
             let state = ResumeState(totalBytes: expectedTotalBytes, chunks: chunks)
@@ -76,7 +80,7 @@ public enum IntegrityVerifier {
         if expectedTotalBytes > 0 && actualSize != expectedTotalBytes {
             return VerificationOutcome(
                 status: .failed,
-                detail: "文件总长不符（实际 \(actualSize) 字节 != 期望 \(expectedTotalBytes) 字节）"
+                detail: "文件总长不符（实际 \(actualSize) 字节 != 期望 \(expectedTotalBytes) 字节，文件已保留）"
             )
         }
 
@@ -103,7 +107,9 @@ public enum IntegrityVerifier {
                 if allExpected.contains(computed.sha256) || allExpected.contains(computed.sha1) || allExpected.contains(computed.md5) {
                     return VerificationOutcome(status: .passed, detail: "严格校验通过（多算法哈希匹配）")
                 }
-                return VerificationOutcome(status: .failed, detail: "严格校验失败：文件内容哈希与网盘元数据不一致")
+                return VerificationOutcome(status: .failed, detail: "严格校验失败：文件内容哈希与网盘元数据不一致（文件已保留）")
+            } catch is CancellationError {
+                return VerificationOutcome(status: .skipped, detail: "校验已取消（文件已保留）")
             } catch {
                 return VerificationOutcome(status: .failed, detail: "计算文件哈希失败：\(error.localizedDescription)")
             }
@@ -140,6 +146,7 @@ public enum IntegrityVerifier {
         var hMd5 = Insecure.MD5()
 
         while true {
+            try Task.checkCancellation()
             let chunk = try fh.read(upToCount: 1024 * 1024)
             guard let chunk, !chunk.isEmpty else { break }
             h256.update(data: chunk)
@@ -172,12 +179,15 @@ public enum IntegrityVerifier {
         }
 
         guard let fh = FileHandle(forReadingAtPath: filePath) else {
-            return VerificationOutcome(status: .failed, detail: "抽样复核无法读取本地文件")
+            return VerificationOutcome(status: .failed, detail: "抽样复核无法读取本地文件（文件已保留）")
         }
         defer { try? fh.close() }
 
         var checked = 0
         for off in offsets {
+            if Task.isCancelled {
+                return VerificationOutcome(status: .skipped, detail: "抽样复核已取消（文件已保留）")
+            }
             let end = min(totalSize - 1, off + sampleLen - 1)
             do {
                 let remote = try await HttpRangeTransport.fetchRangeData(
@@ -191,17 +201,19 @@ public enum IntegrityVerifier {
                 try fh.seek(toOffset: UInt64(off))
                 let local = try fh.read(upToCount: remote.count) ?? Data()
                 if local != remote {
-                    return VerificationOutcome(status: .failed, detail: "抽样复核失败：偏移 \(off) 字节内容与远端不符")
+                    return VerificationOutcome(status: .failed, detail: "抽样复核失败：偏移 \(off) 字节内容与远端不符（文件已保留）")
                 }
                 checked += 1
+            } catch is CancellationError {
+                return VerificationOutcome(status: .skipped, detail: "抽样复核已取消（文件已保留）")
             } catch {
                 continue
             }
         }
 
-        // Critical v2.4.4 fix: NEVER claim passed if 0 samples were fetched!
+        // Critical invariant: NEVER claim passed if 0 samples were fetched!
         if checked == 0 {
-            return VerificationOutcome(status: .skipped, detail: "抽样复核跳过（未能从远端取回样本）")
+            return VerificationOutcome(status: .skipped, detail: "抽样复核跳过（未能从远端取回样本，文件已保留）")
         }
         return VerificationOutcome(status: .passed, detail: "抽样复核通过（\(checked)/\(offsets.count) 段一致）")
     }

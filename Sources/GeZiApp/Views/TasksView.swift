@@ -30,6 +30,7 @@ public struct TasksView: View {
         VStack(spacing: 12) {
             toolbar(p: p)
             taskListCard(p: p)
+            bottomStatusBar(p: p)
             if appState.showLogDrawer {
                 logDrawer(p: p)
             }
@@ -44,7 +45,6 @@ public struct TasksView: View {
     private func toolbar(p: GeZiPalette) -> some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
-                // Filter pills
                 HStack(spacing: 4) {
                     ForEach(TaskFilter.allCases) { f in
                         let active = (appState.taskFilter == f)
@@ -69,26 +69,13 @@ public struct TasksView: View {
 
                 Spacer()
 
-                if appState.totalSpeedBps > 0 {
-                    HStack(spacing: 5) {
-                        Circle().fill(p.success).frame(width: 7, height: 7)
-                        Text(FormatUtil.speed(appState.totalSpeedBps))
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                            .foregroundColor(p.textPrimary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(p.surface)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(p.border, lineWidth: 1))
-                }
-
                 Button {
                     appState.togglePauseResumeAll()
                 } label: {
+                    let hasRunning = (appState.activeDownloadCount + appState.waitingLinkCount) > 0
                     Label(
-                        appState.activeDownloadCount > 0 ? "暂停全部" : "恢复全部",
-                        systemImage: appState.activeDownloadCount > 0 ? "pause.fill" : "play.fill"
+                        hasRunning ? "暂停全部" : "恢复全部",
+                        systemImage: hasRunning ? "pause.fill" : "play.fill"
                     )
                 }
                 .buttonStyle(GeZiSecondaryButtonStyle())
@@ -152,7 +139,46 @@ public struct TasksView: View {
         }
     }
 
-    // MARK: - Task List
+    // MARK: - Grouped Task List (PanKind -> TaskGroup)
+
+    private struct PanSection: Identifiable {
+        let pan: PanKind
+        let groups: [GroupBucket]
+        var id: Int { pan.rawValue }
+    }
+
+    private struct GroupBucket: Identifiable {
+        let id: String
+        let title: String
+        let items: [DownloadTaskItem]
+    }
+
+    private var groupedSections: [PanSection] {
+        let list = appState.filteredTasks
+        guard !list.isEmpty else { return [] }
+        var sections: [PanSection] = []
+        for pan in PanKind.allCases {
+            let panItems = list.filter { $0.panKind == pan }
+            guard !panItems.isEmpty else { continue }
+            var order: [String] = []
+            var map: [String: [DownloadTaskItem]] = [:]
+            var titles: [String: String] = [:]
+            for it in panItems {
+                let gid = it.taskGroupId.isEmpty ? "single-\(it.id.uuidString)" : it.taskGroupId
+                if map[gid] == nil {
+                    order.append(gid)
+                    titles[gid] = it.taskGroupName
+                }
+                map[gid, default: []].append(it)
+            }
+            let buckets = order.compactMap { gid -> GroupBucket? in
+                guard let items = map[gid] else { return nil }
+                return GroupBucket(id: gid, title: titles[gid] ?? "", items: items)
+            }
+            sections.append(PanSection(pan: pan, groups: buckets))
+        }
+        return sections
+    }
 
     private func taskListCard(p: GeZiPalette) -> some View {
         GeZiCard(padding: 0) {
@@ -169,9 +195,46 @@ public struct TasksView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(appState.filteredTasks) { task in
-                            TaskRowView(item: task)
-                            Divider().padding(.leading, 16)
+                        ForEach(groupedSections) { section in
+                            // Pan header
+                            HStack(spacing: 8) {
+                                PanBadgeView(kind: section.pan)
+                                Text(section.pan.displayName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(p.textSecondary)
+                                let count = section.groups.reduce(0) { $0 + $1.items.count }
+                                Text("共 \(count) 项")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(p.textTertiary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(p.surfaceAlt)
+
+                            Divider()
+
+                            ForEach(section.groups) { bucket in
+                                if bucket.items.count > 1 && !bucket.title.isEmpty {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "folder.badge.arrow.down")
+                                            .font(.system(size: 10.5))
+                                            .foregroundColor(p.textTertiary)
+                                        Text("\(bucket.title) · \(bucket.items.count) 个文件")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundColor(p.textTertiary)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 4)
+                                    .background(p.surfaceSunken.opacity(0.6))
+                                }
+
+                                ForEach(bucket.items) { task in
+                                    TaskRowView(item: task)
+                                    Divider().padding(.leading, 16)
+                                }
+                            }
                         }
                     }
                 }
@@ -180,21 +243,106 @@ public struct TasksView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Collapsible Log Drawer
+    // MARK: - Full-Width Bottom Status Bar (v2.5.1)
+
+    private func bottomStatusBar(p: GeZiPalette) -> some View {
+        let active = appState.activeDownloadCount
+        let waiting = appState.waitingLinkCount
+        let speed = appState.totalSmoothedSpeedBps
+        let agg = appState.aggregateActiveBytes
+        let pct = agg.total > 0 ? min(1.0, max(0.0, Double(agg.done) / Double(agg.total))) : 0
+
+        let dotColor: Color = active > 0 ? p.success : (waiting > 0 ? p.warning : p.textTertiary.opacity(0.6))
+        let statusLabel: String = {
+            if active > 0 && waiting > 0 {
+                return "正在下载 \(active) 项 · \(waiting) 项等待取链"
+            } else if active > 0 {
+                return "正在下载 \(active) 项"
+            } else if waiting > 0 {
+                return "\(waiting) 项等待取链"
+            } else {
+                return "空闲"
+            }
+        }()
+
+        return GeZiCard(padding: 10) {
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Circle().fill(dotColor).frame(width: 7.5, height: 7.5)
+                    Text(statusLabel)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(p.textPrimary)
+                        .lineLimit(1)
+                }
+
+                Divider().frame(height: 16)
+
+                Text(FormatUtil.speed(speed))
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(speed > 0 ? p.success : p.textTertiary)
+                    .monospacedDigit()
+                    .frame(minWidth: 86, alignment: .leading)
+
+                if !appState.speedHistorySamples.isEmpty {
+                    SpeedSparklineView(samples: appState.speedHistorySamples)
+                }
+
+                Spacer(minLength: 8)
+
+                if agg.total > 0 {
+                    HStack(spacing: 8) {
+                        Text("\(FormatUtil.size(agg.done)) / \(FormatUtil.size(agg.total))")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(p.textSecondary)
+                            .monospacedDigit()
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(p.surfaceSunken).frame(height: 6)
+                                Capsule()
+                                    .fill(active > 0 ? p.primary : p.borderStrong)
+                                    .frame(width: max(0, geo.size.width * pct), height: 6)
+                            }
+                        }
+                        .frame(width: 96, height: 6)
+
+                        Text(FormatUtil.percent(agg.done, agg.total))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(p.primary)
+                            .monospacedDigit()
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Collapsible Log Drawer (Simple / Detailed Toggle)
 
     private func logDrawer(p: GeZiPalette) -> some View {
-        GeZiCard(padding: 10) {
+        let displayed = appState.visibleLogs
+        return GeZiCard(padding: 10) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("脱敏运行日志（共 \(appState.logs.count) 条）", systemImage: "terminal")
+                HStack(spacing: 10) {
+                    Label("脱敏运行日志（\(displayed.count)/\(appState.logs.count)）", systemImage: "terminal")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(p.textPrimary)
+
+                    Picker("", selection: $appState.settings.logVerbose) {
+                        Text("简单").tag(false)
+                        Text("详细").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 112)
+
                     Spacer()
+
                     Button("复制") {
-                        let text = appState.logs.map { formatLogLine($0) }.joined(separator: "\n")
+                        let text = displayed.map { formatLogLine($0) }.joined(separator: "\n")
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(text, forType: .string)
-                        appState.showToast("已复制运行日志", level: .info)
+                        appState.showIslandNotice("已复制运行日志", level: .info)
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11.5))
@@ -210,16 +358,16 @@ public struct TasksView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
-                        ForEach(appState.logs.suffix(200).reversed()) { entry in
+                        ForEach(displayed.suffix(200).reversed()) { entry in
                             Text(formatLogLine(entry))
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(p.textSecondary)
+                                .foregroundColor(entry.isDetail ? p.textTertiary : p.textSecondary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
-                .frame(height: 130)
+                .frame(height: 132)
                 .padding(8)
                 .background(p.surfaceSunken)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -243,10 +391,12 @@ private struct TaskRowView: View {
 
     var body: some View {
         let p = GeZiPalette.for(scheme)
+        let isHdd = (appState.effectiveDiskMedia == .hdd)
+        let canPlay = item.isPlayableMedia && !item.isPlaceholder && !isHdd && (item.state == .downloading || item.state == .paused || item.state == .completed)
+
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 FileTypeIconView(name: item.fileName, isDir: false)
-                PanBadgeView(kind: item.panKind)
 
                 if item.isTransferFree {
                     Text("免转存")
@@ -255,6 +405,16 @@ private struct TaskRowView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
                         .background(p.success.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+
+                if !item.protocolLabel.isEmpty && item.state == .downloading {
+                    Text(item.protocolLabel)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(p.textSecondary)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1.5)
+                        .background(p.surfaceSunken)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
 
@@ -267,10 +427,12 @@ private struct TaskRowView: View {
                 Spacer()
 
                 statusPill(p: p)
-                actionButtons(p: p)
+                actionButtons(p: p, canPlay: canPlay)
             }
 
-            LaneStripView(lanes: item.laneProgress, isCompleted: item.state == .completed)
+            if !item.isPlaceholder {
+                LaneStripView(lanes: item.laneProgress, isCompleted: item.state == .completed)
+            }
 
             HStack(spacing: 12) {
                 Text("\(FormatUtil.size(item.downloadedBytes)) / \(item.totalBytes > 0 ? FormatUtil.size(item.totalBytes) : "未知")")
@@ -282,9 +444,10 @@ private struct TaskRowView: View {
                     .foregroundColor(item.state == .completed ? p.success : p.primary)
 
                 if item.state == .downloading {
-                    Text(FormatUtil.speed(item.speedBps))
+                    let shownSpeed = item.displaySpeedBps > 0 ? item.displaySpeedBps : item.speedBps
+                    Text(FormatUtil.speed(shownSpeed))
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(p.success)
+                        .foregroundColor(shownSpeed > 0 ? p.success : p.textTertiary)
 
                     if item.activeConnections > 0 {
                         Text("\(item.activeConnections)/\(item.targetConnections) 路")
@@ -292,8 +455,8 @@ private struct TaskRowView: View {
                             .foregroundColor(p.textTertiary)
                     }
 
-                    if item.speedBps > 0 && item.totalBytes > item.downloadedBytes {
-                        let etaSec = Double(item.totalBytes - item.downloadedBytes) / item.speedBps
+                    if shownSpeed > 0 && item.totalBytes > item.downloadedBytes {
+                        let etaSec = Double(item.totalBytes - item.downloadedBytes) / shownSpeed
                         Text("剩余 \(FormatUtil.eta(seconds: etaSec))")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(p.textTertiary)
@@ -316,22 +479,24 @@ private struct TaskRowView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, 11)
         .contextMenu {
-            if item.state == .downloading || item.state == .queued {
+            if [.waitingLink, .downloading, .queued, .preparing].contains(item.state) {
                 Button("暂停") { appState.pauseTask(item) }
             }
             if item.state == .paused || item.state == .failed {
                 Button("继续 / 重试") { appState.resumeTask(item) }
             }
-            if item.isPlayableMedia {
+            if canPlay {
                 Button("边下边播（VLC / IINA）") {
                     let res = PlayerLocator.playFile(at: item.destinationPath, customPlayerPath: appState.settings.customPlayerPath)
-                    appState.showToast(res.info, level: res.ok ? .success : .warning)
+                    appState.showIslandNotice(res.info, level: res.ok ? .success : .warning)
                 }
             }
-            Button("在 Finder 中显示") {
-                PlayerLocator.revealInFinder(item.destinationPath)
+            if !item.isPlaceholder {
+                Button("在 Finder 中显示") {
+                    PlayerLocator.revealInFinder(item.destinationPath)
+                }
             }
             Divider()
             Button("取消并删除本地分片", role: .destructive) {
@@ -350,12 +515,14 @@ private struct TaskRowView: View {
             fg = p.danger; bg = p.dangerLight
         case .paused:
             fg = p.warning; bg = p.warningLight
+        case .waitingLink:
+            fg = p.warning; bg = p.warningLight
         case .downloading:
             fg = p.primary; bg = p.primaryLight
         default:
             fg = p.textSecondary; bg = p.surfaceSunken
         }
-        return Text(item.state.rawValue)
+        return Text(item.displayStatusText)
             .font(.system(size: 10.5, weight: .semibold))
             .foregroundColor(fg)
             .padding(.horizontal, 8)
@@ -364,16 +531,16 @@ private struct TaskRowView: View {
             .clipShape(Capsule())
     }
 
-    private func actionButtons(p: GeZiPalette) -> some View {
+    private func actionButtons(p: GeZiPalette, canPlay: Bool) -> some View {
         HStack(spacing: 4) {
-            if item.isPlayableMedia && (item.state == .downloading || item.state == .paused || item.state == .completed) {
+            if canPlay {
                 iconButton("play.rectangle", help: "边下边播（VLC / IINA）", color: p.primary) {
                     let res = PlayerLocator.playFile(at: item.destinationPath, customPlayerPath: appState.settings.customPlayerPath)
-                    appState.showToast(res.info, level: res.ok ? .success : .warning)
+                    appState.showIslandNotice(res.info, level: res.ok ? .success : .warning)
                 }
             }
 
-            if item.state == .downloading || item.state == .queued || item.state == .preparing {
+            if [.waitingLink, .downloading, .queued, .preparing].contains(item.state) {
                 iconButton("pause.circle", help: "暂停", color: p.textSecondary) {
                     appState.pauseTask(item)
                 }
@@ -383,8 +550,10 @@ private struct TaskRowView: View {
                 }
             }
 
-            iconButton("folder", help: "在 Finder 中显示", color: p.textSecondary) {
-                PlayerLocator.revealInFinder(item.destinationPath)
+            if !item.isPlaceholder {
+                iconButton("folder", help: "在 Finder 中显示", color: p.textSecondary) {
+                    PlayerLocator.revealInFinder(item.destinationPath)
+                }
             }
 
             if item.state == .completed {

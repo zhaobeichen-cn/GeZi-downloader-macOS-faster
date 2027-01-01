@@ -47,13 +47,15 @@ public struct LaneStripView: View {
     }
 }
 
-/// Three-stop Speed Tier segmented slider (Standard 512 / Boost 1024 / Overload 3000).
+/// Three-stop Speed Tier segmented slider (Standard 512 / Output 1024 / Overdrive 2048).
 public struct SpeedTierSlider: View {
     @Environment(\.colorScheme) private var scheme
     @Binding public var tier: SpeedTier
+    public var onSelect: ((SpeedTier) -> Void)?
 
-    public init(tier: Binding<SpeedTier>) {
+    public init(tier: Binding<SpeedTier>, onSelect: ((SpeedTier) -> Void)? = nil) {
         self._tier = tier
+        self.onSelect = onSelect
     }
 
     public var body: some View {
@@ -62,8 +64,12 @@ public struct SpeedTierSlider: View {
             ForEach(SpeedTier.allCases) { item in
                 let selected = (tier == item)
                 Button {
-                    withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
-                        tier = item
+                    if let onSelect {
+                        onSelect(item)
+                    } else {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.8)) {
+                            tier = item
+                        }
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -76,7 +82,7 @@ public struct SpeedTierSlider: View {
                     .foregroundColor(selected ? p.textPrimary : p.textSecondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(selected ? p.surface : Color.clear)
+                    .background(selected ? selectedBg(for: item, palette: p) : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .shadow(color: selected ? Color.black.opacity(0.08) : .clear, radius: 2, y: 1)
                 }
@@ -96,52 +102,278 @@ public struct SpeedTierSlider: View {
         case .overload: return p.danger
         }
     }
+
+    private func selectedBg(for item: SpeedTier, palette p: GeZiPalette) -> Color {
+        switch item {
+        case .standard: return p.surface
+        case .boost: return p.warning.opacity(scheme == .dark ? 0.22 : 0.14)
+        case .overload: return p.danger.opacity(scheme == .dark ? 0.24 : 0.14)
+        }
+    }
 }
 
-/// Floating Dynamic Island notification pill.
-public struct ToastIslandView: View {
+/// Upgraded Dynamic Island pill with flat glow status dot, hover pause, and optional action button (v2.5.1).
+public struct DynamicIslandView: View {
     @Environment(\.colorScheme) private var scheme
-    public let toast: ToastMessage
+    public let island: IslandState
+    public let onHoverChanged: (Bool) -> Void
+    public let onRevealUpdate: (String) -> Void
+    public let onDismiss: () -> Void
 
-    public init(toast: ToastMessage) {
-        self.toast = toast
+    public init(
+        island: IslandState,
+        onHoverChanged: @escaping (Bool) -> Void,
+        onRevealUpdate: @escaping (String) -> Void,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.island = island
+        self.onHoverChanged = onHoverChanged
+        self.onRevealUpdate = onRevealUpdate
+        self.onDismiss = onDismiss
     }
 
     public var body: some View {
         let p = GeZiPalette.for(scheme)
-        HStack(spacing: 8) {
-            Image(systemName: iconName)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(accent(p))
-            Text(toast.text)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(p.textPrimary)
-                .lineLimit(2)
+        HStack(spacing: 9) {
+            Circle()
+                .fill(dotColor(p))
+                .frame(width: 7.5, height: 7.5)
+                .shadow(color: dotColor(p).opacity(0.6), radius: 4)
+
+            switch island.mode {
+            case .notice(let text, _):
+                Text(text)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(p.textPrimary)
+                    .lineLimit(2)
+
+            case .queued(let files, let totalBytes):
+                let sizeStr = totalBytes > 0 ? " · \(FormatUtil.size(totalBytes))" : ""
+                Text("已加入下载队列：\(files) 个文件\(sizeStr)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(p.textPrimary)
+                    .lineLimit(1)
+
+            case .stage(let text):
+                ProgressView().controlSize(.mini)
+                Text(text)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(p.textPrimary)
+                    .lineLimit(1)
+
+            case .updateProgress(let version, let percent, let speedBps, let phase):
+                let pctStr = String(format: "%.0f%%", min(100, max(0, percent * 100)))
+                let spdStr = speedBps > 0 ? " · \(FormatUtil.speed(speedBps))" : ""
+                Text("\(phase) \(version) (\(pctStr)\(spdStr))")
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .foregroundColor(p.textPrimary)
+                    .lineLimit(1)
+
+            case .updateDone(let path, let fileName):
+                Text("更新包已下载：\(fileName)")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(p.textPrimary)
+                    .lineLimit(1)
+                Button("查看") {
+                    onRevealUpdate(path)
+                    onDismiss()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(p.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(p.primaryLight)
+                .clipShape(Capsule())
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 8.5)
         .background(p.surface.opacity(0.97))
         .clipShape(Capsule())
         .overlay(Capsule().stroke(p.borderStrong, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.16), radius: 14, y: 4)
+        .shadow(color: Color.black.opacity(0.15), radius: 12, y: 4)
+        .onHover(perform: onHoverChanged)
     }
 
-    private var iconName: String {
-        switch toast.level {
-        case .info: return "info.circle.fill"
-        case .success: return "checkmark.circle.fill"
-        case .warning: return "exclamationmark.triangle.fill"
-        case .error: return "xmark.octagon.fill"
+    private func dotColor(_ p: GeZiPalette) -> Color {
+        switch island.mode {
+        case .notice(_, let level):
+            switch level {
+            case .info: return p.primary
+            case .success: return p.success
+            case .warning: return p.warning
+            case .error: return p.danger
+            }
+        case .queued, .updateDone:
+            return p.success
+        case .stage, .updateProgress:
+            return p.primary
         }
     }
+}
 
-    private func accent(_ p: GeZiPalette) -> Color {
-        switch toast.level {
-        case .info: return p.primary
-        case .success: return p.success
-        case .warning: return p.warning
-        case .error: return p.danger
+/// Compact 60-sample real-time speed sparkline for the TasksView bottom status bar.
+public struct SpeedSparklineView: View {
+    @Environment(\.colorScheme) private var scheme
+    public let samples: [Double]
+
+    public init(samples: [Double]) {
+        self.samples = samples
+    }
+
+    public var body: some View {
+        let p = GeZiPalette.for(scheme)
+        Canvas { ctx, size in
+            guard samples.count >= 2 else { return }
+            let peak = max(1024.0, samples.max() ?? 1024.0)
+            let stepX = size.width / CGFloat(max(1, samples.count - 1))
+
+            var line = Path()
+            var fill = Path()
+            for (idx, v) in samples.enumerated() {
+                let x = CGFloat(idx) * stepX
+                let y = size.height - CGFloat(min(1.0, max(0.0, v / peak))) * (size.height - 2) - 1
+                if idx == 0 {
+                    line.move(to: CGPoint(x: x, y: y))
+                    fill.move(to: CGPoint(x: x, y: size.height))
+                    fill.addLine(to: CGPoint(x: x, y: y))
+                } else {
+                    line.addLine(to: CGPoint(x: x, y: y))
+                    fill.addLine(to: CGPoint(x: x, y: y))
+                }
+            }
+            fill.addLine(to: CGPoint(x: CGFloat(samples.count - 1) * stepX, y: size.height))
+            fill.closeSubpath()
+
+            ctx.fill(fill, with: .color(p.primary.opacity(0.18)))
+            ctx.stroke(line, with: .color(p.primary), lineWidth: 1.4)
         }
+        .frame(width: 78, height: 20)
+    }
+}
+
+/// Native SwiftUI Markdown renderer for release notes (headings, lists, quotes, dividers, code blocks, inline bold/code).
+public struct MarkdownReleaseNotesView: View {
+    @Environment(\.colorScheme) private var scheme
+    public let markdown: String
+
+    public init(markdown: String) {
+        self.markdown = markdown
+    }
+
+    public var body: some View {
+        let p = GeZiPalette.for(scheme)
+        let blocks = parseBlocks(markdown)
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let level, let text):
+                    inlineText(text)
+                        .font(.system(size: level <= 2 ? 14 : 13, weight: .bold))
+                        .foregroundColor(p.textPrimary)
+                        .padding(.top, level <= 2 ? 4 : 2)
+
+                case .bullet(let text):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundColor(p.primary)
+                        inlineText(text)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(p.textPrimary)
+                    }
+
+                case .quote(let text):
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(p.borderStrong)
+                            .frame(width: 3)
+                        inlineText(text)
+                            .font(.system(size: 12))
+                            .foregroundColor(p.textSecondary)
+                    }
+                    .padding(.vertical, 2)
+
+                case .code(let code):
+                    Text(code)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(p.textPrimary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.surfaceSunken)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                case .divider:
+                    Divider().padding(.vertical, 2)
+
+                case .paragraph(let text):
+                    inlineText(text)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(p.textPrimary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private enum Block {
+        case heading(Int, String)
+        case bullet(String)
+        case quote(String)
+        case code(String)
+        case divider
+        case paragraph(String)
+    }
+
+    private func inlineText(_ raw: String) -> Text {
+        if let attr = try? AttributedString(markdown: raw, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    private func parseBlocks(_ text: String) -> [Block] {
+        var out: [Block] = []
+        var inCode = false
+        var codeBuf: [String] = []
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCode {
+                    out.append(.code(codeBuf.joined(separator: "\n")))
+                    codeBuf.removeAll()
+                    inCode = false
+                } else {
+                    inCode = true
+                }
+                continue
+            }
+            if inCode {
+                codeBuf.append(rawLine)
+                continue
+            }
+            if trimmed.isEmpty { continue }
+            if trimmed == "---" || trimmed == "***" {
+                out.append(.divider)
+            } else if trimmed.hasPrefix("### ") {
+                out.append(.heading(3, String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                out.append(.heading(2, String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                out.append(.heading(1, String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                out.append(.bullet(String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("> ") {
+                out.append(.quote(String(trimmed.dropFirst(2))))
+            } else {
+                out.append(.paragraph(trimmed))
+            }
+        }
+        if inCode && !codeBuf.isEmpty {
+            out.append(.code(codeBuf.joined(separator: "\n")))
+        }
+        return out
     }
 }
 

@@ -74,9 +74,9 @@ final class CoreSupportTests: XCTestCase {
     func testSpeedTierAndPresets() {
         XCTAssertEqual(SpeedTier.standard.ceiling, 512)
         XCTAssertEqual(SpeedTier.boost.ceiling, 1024)
-        XCTAssertEqual(SpeedTier.overload.ceiling, 3000)
+        XCTAssertEqual(SpeedTier.overload.ceiling, 2048)
 
-        let presets = [16, 64, 256, 512, 1024, 3000]
+        let presets = [16, 64, 256, 512, 1024, 2048]
         XCTAssertEqual(SpeedTier.standard.visiblePresets(from: presets), [16, 64, 256, 512])
         XCTAssertEqual(SpeedTier.boost.visiblePresets(from: presets), [16, 64, 256, 512, 1024])
         XCTAssertEqual(SpeedTier.overload.visiblePresets(from: presets), presets)
@@ -91,8 +91,8 @@ final class CoreSupportTests: XCTestCase {
         XCTAssertTrue(DownloadSizing.trustsExpectedHash(panKind: .aliyun))
         XCTAssertTrue(DownloadSizing.trustsExpectedHash(panKind: .xunlei))
 
-        XCTAssertEqual(DownloadSizing.memoryBufferBytes(isHdd: false), 256 * 1024 * 1024)
-        XCTAssertEqual(DownloadSizing.memoryBufferBytes(isHdd: true), 512 * 1024 * 1024)
+        XCTAssertEqual(DownloadSizing.memoryBufferBytes(isHdd: false), DownloadSizing.autoPerTaskCapBytes)
+        XCTAssertEqual(DownloadSizing.memoryBufferBytes(isHdd: true), DownloadSizing.autoPerTaskCapBytes)
 
         XCTAssertEqual(SlowWatchdog.median([100, 300, 200]), 200)
         XCTAssertEqual(SlowWatchdog.median([100, 200, 300, 400]), 250)

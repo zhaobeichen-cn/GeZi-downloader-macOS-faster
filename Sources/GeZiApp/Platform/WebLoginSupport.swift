@@ -22,8 +22,29 @@ import WebKit
 import GeZiCore
 import GeZiProviders
 
-/// Deterministic per-pan `WKWebsiteDataStore` identifiers so each cloud drive's
-/// embedded login session is isolated from Safari and from other cloud drives.
+/// Process-wide mutex preventing concurrent manual login sheets and blocking background
+/// captcha/renewal WebViews while the user is interacting with a login sheet (upstream v2.5.1).
+@MainActor
+public final class LoginWindowMutex {
+    public static let shared = LoginWindowMutex()
+    public private(set) var isManualLoginOpen: Bool = false
+
+    private init() {}
+
+    @discardableResult
+    public func acquire() -> Bool {
+        if isManualLoginOpen { return false }
+        isManualLoginOpen = true
+        return true
+    }
+
+    public func release() {
+        isManualLoginOpen = false
+    }
+}
+
+/// Deterministic per-pan & per-account `WKWebsiteDataStore` identifiers so each cloud drive's
+/// (and each Aliyun account's) embedded login session is isolated from Safari and other accounts.
 public enum PanWebDataStore {
     private static let uuids: [PanKind: UUID] = [
         .quark: UUID(uuidString: "A10E4B10-5E6A-4A91-9A2D-111111111100")!,
@@ -33,14 +54,17 @@ public enum PanWebDataStore {
     ]
 
     @MainActor
-    public static func store(for kind: PanKind) -> WKWebsiteDataStore {
+    public static func store(for kind: PanKind, profileUUID: UUID? = nil) -> WKWebsiteDataStore {
+        if let profileUUID {
+            return WKWebsiteDataStore(forIdentifier: profileUUID)
+        }
         let id = uuids[kind] ?? uuids[.quark]!
         return WKWebsiteDataStore(forIdentifier: id)
     }
 
     @MainActor
-    public static func clearSession(for kind: PanKind) async {
-        let ds = store(for: kind)
+    public static func clearSession(for kind: PanKind, profileUUID: UUID? = nil) async {
+        let ds = store(for: kind, profileUUID: profileUUID)
         let types: Set<String> = [
             WKWebsiteDataTypeCookies,
             WKWebsiteDataTypeLocalStorage,
@@ -198,14 +222,38 @@ public enum PanWebScripts {
     }
 }
 
-/// Native macOS hidden `WKWebView` Xunlei web captcha_token & deviceid fetcher.
+/// Native macOS hidden `WKWebView` Xunlei web `captcha_token` & `deviceid` fetcher.
+/// Upgraded to v2.5.1: 2x reload extending deadline, 120s max cooldown, 120s cache,
+/// `invalidate()` on server rejection, `resetCooldown()` on manual renewal, and `LoginWindowMutex` guard.
 @MainActor
 public final class XunleiWebCaptchaFetcher {
     public static let shared = XunleiWebCaptchaFetcher()
     public var isLoginSheetOpen: Bool = false
 
+    private var cachedResult: (captcha: String, deviceId: String?, altDeviceId: String?, fetchedAt: Date)? = nil
+    private var failStreak: Int = 0
+    private var cooldownUntil: Date = .distantPast
+
+    public func invalidate() {
+        cachedResult = nil
+    }
+
+    public func resetCooldown() {
+        cachedResult = nil
+        failStreak = 0
+        cooldownUntil = .distantPast
+    }
+
     public func fetch(clientId: String) async -> (captcha: String?, deviceId: String?, altDeviceId: String?) {
-        guard !isLoginSheetOpen else { return (nil, nil, nil) }
+        guard !isLoginSheetOpen, !LoginWindowMutex.shared.isManualLoginOpen else {
+            return (nil, nil, nil)
+        }
+        if let cached = cachedResult, Date().timeIntervalSince(cached.fetchedAt) < 120 {
+            return (cached.captcha, cached.deviceId, cached.altDeviceId)
+        }
+        if Date() < cooldownUntil {
+            return (nil, nil, nil)
+        }
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = PanWebDataStore.store(for: .xunlei)
@@ -234,9 +282,14 @@ public final class XunleiWebCaptchaFetcher {
             ? ["captcha_\(cid)"]
             : ["captcha_\(cid)", "captcha_\(XunleiConstants.clientId)"]
 
-        let deadline = Date().addingTimeInterval(25)
-        var reloaded = false
+        var deadline = Date().addingTimeInterval(30)
+        var reloads = 0
+        let maxReloads = 2
+
         while Date() < deadline {
+            if isLoginSheetOpen || LoginWindowMutex.shared.isManualLoginOpen {
+                return (nil, nil, nil)
+            }
             try? await Task.sleep(nanoseconds: 700_000_000)
 
             var capJson: String? = nil
@@ -258,10 +311,11 @@ public final class XunleiWebCaptchaFetcher {
             let expDate = XunleiProtocol.parseJsExpiresAt(expStr)
             let expired = (expDate == nil) || (expDate! <= Date().addingTimeInterval(-5))
             if expired {
-                if !reloaded, let key = hitKey {
-                    reloaded = true
+                if reloads < maxReloads, let key = hitKey {
+                    reloads += 1
                     _ = try? await web.evaluateJavaScript("try{localStorage.removeItem('\(key)');}catch(e){}")
                     web.reload()
+                    deadline = Date().addingTimeInterval(30)
                 }
                 continue
             }
@@ -274,19 +328,33 @@ public final class XunleiWebCaptchaFetcher {
 
             let primary = !lsDev.isEmpty ? lsDev : cookieDev
             let alt = (!lsDev.isEmpty && !cookieDev.isEmpty && cookieDev != lsDev) ? cookieDev : nil
+            failStreak = 0
+            cooldownUntil = .distantPast
+            cachedResult = (token, primary.isEmpty ? nil : primary, alt, Date())
             return (token, primary.isEmpty ? nil : primary, alt)
         }
+
+        failStreak += 1
+        let backoff = min(120.0, 15.0 * pow(2.0, Double(min(failStreak - 1, 3))))
+        cooldownUntil = Date().addingTimeInterval(backoff)
         return (nil, nil, nil)
     }
 }
 
 /// Embedded `WKWebView` login sheet for Quark, UC, Aliyun, and Xunlei.
+/// Supports per-account Aliyun `profileUUID`, preserves existing Aliyun device identity during validation,
+/// enforces `LoginWindowMutex`, and uses tightened v2.5.0 polling (1.0s poll / 1.5s validate throttle).
 public struct WebLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
 
     public let kind: PanKind
     public let clearSessionOnStart: Bool
+    public let profileUUID: UUID?
+    public let existingAliyunDeviceId: String
+    public let existingAliyunPrivateKey: String
+    public let expectedAliyunUserId: String
+    public let titleSuffix: String
     public let onCaptured: (String) -> Void
     public let onLog: (String) -> Void
 
@@ -298,15 +366,26 @@ public struct WebLoginSheet: View {
     @State private var pollTask: Task<Void, Never>? = nil
     @State private var lastFailedCred: String = ""
     @State private var lastValidateAt: Date = .distantPast
+    @State private var acquiredMutex: Bool = false
 
     public init(
         kind: PanKind,
         clearSessionOnStart: Bool = true,
+        profileUUID: UUID? = nil,
+        existingAliyunDeviceId: String = "",
+        existingAliyunPrivateKey: String = "",
+        expectedAliyunUserId: String = "",
+        titleSuffix: String = "内嵌登录",
         onCaptured: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void
     ) {
         self.kind = kind
         self.clearSessionOnStart = clearSessionOnStart
+        self.profileUUID = profileUUID
+        self.existingAliyunDeviceId = existingAliyunDeviceId
+        self.existingAliyunPrivateKey = existingAliyunPrivateKey
+        self.expectedAliyunUserId = expectedAliyunUserId
+        self.titleSuffix = titleSuffix
         self.onCaptured = onCaptured
         self.onLog = onLog
     }
@@ -314,10 +393,9 @@ public struct WebLoginSheet: View {
     public var body: some View {
         let p = GeZiPalette.for(scheme)
         VStack(spacing: 0) {
-            // Header
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(kind.displayName) · 内嵌登录")
+                    Text("\(kind.displayName) · \(titleSuffix)")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(p.textPrimary)
                     HStack(spacing: 6) {
@@ -341,10 +419,10 @@ public struct WebLoginSheet: View {
 
             Divider()
 
-            // WKWebView body
             EmbeddedWKWebView(
                 kind: kind,
                 clearSessionOnStart: clearSessionOnStart,
+                profileUUID: profileUUID,
                 onReady: { wv in
                     self.webViewRef = wv
                     self.statusText = "请在下方页面完成登录，成功后本窗口将自动关闭"
@@ -353,12 +431,14 @@ public struct WebLoginSheet: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 920, height: 700)
+        .frame(width: 960, height: 740)
         .onAppear {
+            acquiredMutex = LoginWindowMutex.shared.acquire()
             if kind == .xunlei { XunleiWebCaptchaFetcher.shared.isLoginSheetOpen = true }
         }
         .onDisappear {
             pollTask?.cancel()
+            if acquiredMutex { LoginWindowMutex.shared.release() }
             if kind == .xunlei { XunleiWebCaptchaFetcher.shared.isLoginSheetOpen = false }
         }
         .sheet(isPresented: $showManualPaste) {
@@ -416,7 +496,7 @@ public struct WebLoginSheet: View {
         pollTask?.cancel()
         pollTask = Task { @MainActor in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if Task.isCancelled { break }
                 guard let wv = webViewRef else { continue }
                 await pollOnce(webView: wv)
@@ -434,15 +514,21 @@ public struct WebLoginSheet: View {
             }
             let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if token == lastFailedCred { return }
-            if Date().timeIntervalSince(lastValidateAt) < 5.0 { return }
+            if Date().timeIntervalSince(lastValidateAt) < 1.5 { return }
             lastValidateAt = Date()
             statusText = "检测到登录令牌，正在验证…"
 
-            let (ok, nick) = await validateToken(token)
+            let (ok, nick, mismatch) = await validateToken(token)
+            if mismatch {
+                lastFailedCred = token
+                statusText = "检测到其他阿里云盘账号，请使用原账号登录完成续期"
+                onLog("[续期] 网页抓取到的阿里云盘账号与当前主账号不一致，已丢弃")
+                return
+            }
             if ok {
                 statusOk = true
                 statusText = "登录成功：\(nick)"
-                onLog("[登录] \(kind.displayName) 内嵌登录成功：\(nick)")
+                onLog("[登录] \(kind.displayName) \(titleSuffix)成功：\(nick)")
                 pollTask?.cancel()
                 onCaptured(token)
                 dismiss()
@@ -460,7 +546,7 @@ public struct WebLoginSheet: View {
             let ck = CookieText.join(map)
             guard UcDriveClient.looksLikeCompleteUcCookie(ck) else { return }
             if ck == lastFailedCred { return }
-            if Date().timeIntervalSince(lastValidateAt) < 5.0 { return }
+            if Date().timeIntervalSince(lastValidateAt) < 1.5 { return }
             lastValidateAt = Date()
             statusText = "检测到登录态，正在验证…"
 
@@ -490,19 +576,27 @@ public struct WebLoginSheet: View {
         }
     }
 
-    private func validateToken(_ token: String) async -> (Bool, String) {
+    private func validateToken(_ token: String) async -> (ok: Bool, nick: String, userMismatch: Bool) {
         if kind == .aliyun {
             let short = token.hasPrefix("at:")
             let val = (token.hasPrefix("at:") || token.hasPrefix("rt:")) ? String(token.dropFirst(3)) : token
-            let cli = short ? AliyunClient(accessToken: val) : AliyunClient(refreshToken: val)
-            return await cli.validate()
+            let cli = short
+                ? AliyunClient(accessToken: val, deviceId: existingAliyunDeviceId, devicePrivateKey: existingAliyunPrivateKey)
+                : AliyunClient(refreshToken: val, deviceId: existingAliyunDeviceId, devicePrivateKey: existingAliyunPrivateKey)
+            let (ok, nick) = await cli.validate()
+            if ok && !expectedAliyunUserId.isEmpty && !cli.userId.isEmpty && cli.userId != expectedAliyunUserId {
+                return (false, "", true)
+            }
+            return (ok, nick, false)
         } else {
             if let rec = XunleiProtocol.parseRecord(token) {
                 let cli = XunleiClient(panToken: rec.accessToken, captchaToken: rec.captchaToken, deviceId: rec.deviceId)
-                return await cli.validate()
+                let (ok, nick) = await cli.validate()
+                return (ok, nick, false)
             }
             let cli = XunleiClient(panToken: token)
-            return await cli.validate()
+            let (ok, nick) = await cli.validate()
+            return (ok, nick, false)
         }
     }
 }
@@ -510,17 +604,18 @@ public struct WebLoginSheet: View {
 private struct EmbeddedWKWebView: NSViewRepresentable {
     let kind: PanKind
     let clearSessionOnStart: Bool
+    let profileUUID: UUID?
     let onReady: (WKWebView) -> Void
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = PanWebDataStore.store(for: kind)
+        config.websiteDataStore = PanWebDataStore.store(for: kind, profileUUID: profileUUID)
         let web = WKWebView(frame: .zero, configuration: config)
         web.customUserAgent = PanWebScripts.desktopUserAgent
 
         Task { @MainActor in
             if clearSessionOnStart {
-                await PanWebDataStore.clearSession(for: kind)
+                await PanWebDataStore.clearSession(for: kind, profileUUID: profileUUID)
             }
             if let url = URL(string: PanWebScripts.loginUrl(for: kind)) {
                 web.load(URLRequest(url: url))

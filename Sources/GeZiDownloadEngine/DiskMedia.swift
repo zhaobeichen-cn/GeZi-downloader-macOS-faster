@@ -27,7 +27,69 @@ public enum DiskMediaKind: String, Sendable {
 }
 
 public enum DiskMedia {
+    private static let overrideLock = NSLock()
+    private static var _forcedOverride: DiskMediaKind?
+
+    /// Optional thread-safe manual override for disk media detection (checked first in `detect(forPath:)`).
+    public static var forcedOverride: DiskMediaKind? {
+        get { overrideLock.withLock { _forcedOverride } }
+        set { overrideLock.withLock { _forcedOverride = newValue } }
+    }
+
     public static func detect(forPath path: String) -> DiskMediaKind {
+        if let forced = forcedOverride {
+            return forced
+        }
+
+        let target = existingAncestorPath(for: path)
+        var fs = statfs()
+        guard statfs(target, &fs) == 0 else { return .ssd }
+
+        let mountFrom = extractCString(from: &fs.f_mntfromname)
+        // e.g. "/dev/disk3s5" -> "disk3s5"
+        guard mountFrom.hasPrefix("/dev/") else { return .ssd }
+        let bsdName = String(mountFrom.dropFirst("/dev/".count))
+
+        if let solidState = querySolidState(bsdName: bsdName) {
+            return solidState ? .ssd : .hdd
+        }
+        // Strip partition suffix (disk3s5 -> disk3) and retry
+        if let wholeDisk = wholeDiskBsdName(from: bsdName),
+           let solidState = querySolidState(bsdName: wholeDisk) {
+            return solidState ? .ssd : .hdd
+        }
+        return .ssd
+    }
+
+    /// Returns true if `path` should be treated as a rotational HDD (respecting `forcedOverride`).
+    public static func treatsAsHdd(forPath path: String) -> Bool {
+        detect(forPath: path) == .hdd
+    }
+
+    /// Returns a canonical key identifying the underlying physical disk / volume for `path`
+    /// (whole-disk BSD name like `"disk3"` when available, else mount point).
+    public static func physicalVolumeKey(forPath path: String) -> String {
+        let target = existingAncestorPath(for: path)
+        var fs = statfs()
+        guard statfs(target, &fs) == 0 else { return "/" }
+
+        let mountFrom = extractCString(from: &fs.f_mntfromname)
+        if mountFrom.hasPrefix("/dev/") {
+            let bsdName = String(mountFrom.dropFirst("/dev/".count))
+            if let wholeFromIO = queryWholeDiskName(bsdName: bsdName), !wholeFromIO.isEmpty {
+                return wholeFromIO
+            }
+            if let whole = wholeDiskBsdName(from: bsdName) {
+                return whole
+            }
+            return bsdName
+        }
+
+        let mountOn = extractCString(from: &fs.f_mntonname)
+        return mountOn.isEmpty ? "/" : mountOn
+    }
+
+    private static func existingAncestorPath(for path: String) -> String {
         var target = path
         let fm = FileManager.default
         while !target.isEmpty && !fm.fileExists(atPath: target) {
@@ -35,35 +97,41 @@ public enum DiskMedia {
             if parent == target { break }
             target = parent
         }
-        if target.isEmpty { target = "/" }
+        return target.isEmpty ? "/" : target
+    }
 
-        var fs = statfs()
-        guard statfs(target, &fs) == 0 else { return .ssd }
-
-        let mountFrom = withUnsafePointer(to: &fs.f_mntfromname) { ptr -> String in
+    private static func extractCString<T>(from tuple: inout T) -> String {
+        withUnsafePointer(to: &tuple) { ptr -> String in
             ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cstr in
                 String(cString: cstr)
             }
         }
-        // e.g. "/dev/disk3s5" -> "disk3s5"
-        let bsdName: String
-        if mountFrom.hasPrefix("/dev/") {
-            bsdName = String(mountFrom.dropFirst("/dev/".count))
-        } else {
-            return .ssd
-        }
+    }
 
-        if let solidState = querySolidState(bsdName: bsdName) {
-            return solidState ? .ssd : .hdd
-        }
-        // Strip partition suffix (disk3s5 -> disk3) and retry
+    private static func wholeDiskBsdName(from bsdName: String) -> String? {
         if let sRange = bsdName.range(of: #"^disk\d+"#, options: .regularExpression) {
-            let wholeDisk = String(bsdName[sRange])
-            if let solidState = querySolidState(bsdName: wholeDisk) {
-                return solidState ? .ssd : .hdd
-            }
+            return String(bsdName[sRange])
         }
-        return .ssd
+        return nil
+    }
+
+    private static func queryWholeDiskName(bsdName: String) -> String? {
+        guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdName) else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+
+        // Walk up to parent IOMedia with Whole == true if possible
+        if let parentName = IORegistryEntrySearchCFProperty(
+            service,
+            kIOServicePlane,
+            kIOBSDNameKey as CFString,
+            kCFAllocatorDefault,
+            IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+        ) as? String {
+            return wholeDiskBsdName(from: parentName) ?? parentName
+        }
+        return nil
     }
 
     private static func querySolidState(bsdName: String) -> Bool? {
@@ -95,5 +163,48 @@ public enum DiskMedia {
             return solid
         }
         return nil
+    }
+}
+
+/// Pre-download destination volume free-space checker.
+public enum DiskSpaceChecker {
+    /// Returns available free space in bytes for the volume containing `path`, or `nil` if unavailable.
+    public static func availableFreeSpace(forPath path: String) -> Int64? {
+        var target = path
+        let fm = FileManager.default
+        while !target.isEmpty && !fm.fileExists(atPath: target) {
+            let parent = (target as NSString).deletingLastPathComponent
+            if parent == target { break }
+            target = parent
+        }
+        if target.isEmpty { target = "/" }
+
+        let url = URL(fileURLWithPath: target)
+        if let vals = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) {
+            if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+                return important
+            }
+            if let cap = vals.volumeAvailableCapacity, cap > 0 {
+                return Int64(cap)
+            }
+        }
+
+        var fs = statfs()
+        if statfs(target, &fs) == 0 {
+            let avail = UInt64(fs.f_bavail) &* UInt64(fs.f_bsize)
+            return Int64(min(avail, UInt64(Int64.max)))
+        }
+        return nil
+    }
+
+    /// Checks whether the destination volume has at least `requiredBytes` available.
+    /// If free space cannot be determined (`available == nil`), returns `ok = true` so unknown mounts aren't blocked.
+    public static func checkSpace(forPath path: String, requiredBytes: Int64) -> (ok: Bool, available: Int64?, required: Int64) {
+        let req = max(0, requiredBytes)
+        guard req > 0 else { return (true, availableFreeSpace(forPath: path), 0) }
+        guard let avail = availableFreeSpace(forPath: path) else {
+            return (true, nil, req)
+        }
+        return (avail >= req, avail, req)
     }
 }

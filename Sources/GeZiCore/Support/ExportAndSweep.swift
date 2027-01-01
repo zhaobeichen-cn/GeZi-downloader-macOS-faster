@@ -32,10 +32,12 @@ public enum LinkExporter {
     public struct Item: Equatable, Sendable {
         public let url: String
         public let outputPath: String
+        public let size: Int64
 
-        public init(url: String, outputPath: String) {
+        public init(url: String, outputPath: String, size: Int64 = 0) {
             self.url = url
             self.outputPath = outputPath
+            self.size = size
         }
     }
 

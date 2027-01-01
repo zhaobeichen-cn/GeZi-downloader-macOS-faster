@@ -130,14 +130,16 @@ public struct GitHubRelease: Equatable, Sendable {
     }
 }
 
-/// Checks GitHub Releases for the macOS repository (`sumomoshinqi/GeZi-downloader-macOS`).
+/// Checks GitHub Releases for the macOS repository (`sumomoshinqi/GeZi-downloader-macOS`),
+/// with explicit request timeout and HTTP 403 rate-limit fallback to `/releases/latest` HTML redirect.
 public final class GitHubReleaseChecker: Sendable {
-    public static let currentVersion = UpdateVersion(major: 2, minor: 4, patch: 4)
-    public static let repoOwner = "sumomoshinqi"
-    public static let repoName = "GeZi-downloader-macOS"
+    public static let currentVersion = UpdateVersion(major: 2, minor: 5, patch: 1)
+    public static let repoOwner = "zhaobeichen-cn"
+    public static let repoName = "GeZi-downloader-macOS-faster"
     public static let upstreamRepoUrl = "https://github.com/huaotem-bot/GeZi-downloader"
     public static let repoUrl = "https://github.com/\(repoOwner)/\(repoName)"
     public static let releasesPageUrl = "\(repoUrl)/releases"
+    public static let latestWebUrl = "\(repoUrl)/releases/latest"
     public static let latestApiUrl = "https://api.github.com/repos/\(repoOwner)/\(repoName)/releases/latest"
 
     private let timeout: TimeInterval
@@ -151,18 +153,79 @@ public final class GitHubReleaseChecker: Sendable {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.setValue("GeZi-macOS-Updater (\(Self.repoUrl))", forHTTPHeaderField: "User-Agent")
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        do {
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = timeout
-            let session = URLSession(configuration: config)
-            defer { session.finishTasksAndInvalidate() }
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+
+        let result = await fetchWithTrueTimeout(request: req, timeout: timeout)
+        if let (data, http) = result {
+            if (200..<300).contains(http.statusCode), let parsed = Self.parse(data: data) {
+                return parsed
+            }
+            let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining")
+            if http.statusCode == 403 && remaining == "0" {
+                return await fallbackWebLatest()
+            }
+            if http.statusCode == 403 || http.statusCode == 429 {
+                return await fallbackWebLatest()
+            }
+        }
+        return nil
+    }
+
+    /// Fallback when GitHub REST API is rate-limited: follows `/releases/latest` redirect to extract `/releases/tag/<tag>`.
+    public func fallbackWebLatest() async -> GitHubRelease? {
+        guard let url = URL(string: Self.latestWebUrl) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+
+        guard let (_, http) = await fetchWithTrueTimeout(request: req, timeout: timeout) else {
+            return nil
+        }
+        let finalStr = http.url?.absoluteString ?? http.value(forHTTPHeaderField: "Location") ?? ""
+        return Self.parseTagFromRedirect(finalStr)
+    }
+
+    /// Extracts a minimal `GitHubRelease` from a redirected `/releases/tag/<tag>` URL.
+    public static func parseTagFromRedirect(_ urlString: String) -> GitHubRelease? {
+        guard let range = urlString.range(of: "/releases/tag/") else { return nil }
+        var rawTag = String(urlString[range.upperBound...])
+        if let end = rawTag.firstIndex(where: { $0 == "?" || $0 == "#" || $0 == "/" }) {
+            rawTag = String(rawTag[..<end])
+        }
+        rawTag = rawTag.removingPercentEncoding ?? rawTag
+        guard let version = UpdateVersion.parse(rawTag) else { return nil }
+        return GitHubRelease(
+            tagName: rawTag,
+            version: version,
+            title: "鸽子下载 \(rawTag)",
+            body: "（GitHub API 限流，已通过网页回退检测到新版本，可点击下方按钮下载或前往发布页查看更新日志。）",
+            htmlUrl: "\(releasesPageUrl)/tag/\(rawTag)"
+        )
+    }
+
+    private func fetchWithTrueTimeout(request: URLRequest, timeout: TimeInterval) async -> (Data, HTTPURLResponse)? {
+        let secs = max(2.0, timeout)
+        return await withTaskGroup(of: (Data, HTTPURLResponse)?.self) { group in
+            group.addTask {
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = secs
+                config.timeoutIntervalForResource = secs
+                let session = URLSession(configuration: config)
+                defer { session.finishTasksAndInvalidate() }
+                do {
+                    let (data, resp) = try await session.data(for: request)
+                    guard let http = resp as? HTTPURLResponse else { return nil }
+                    return (data, http)
+                } catch {
+                    return nil
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
                 return nil
             }
-            return Self.parse(data: data)
-        } catch {
-            return nil
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
     }
 
@@ -215,7 +278,11 @@ public enum DiagnosticsPack {
         panThreads: [PanKind: Int],
         concurrentTasks: Int,
         downloadDir: String,
-        recentLogs: [String]
+        recentLogs: [String],
+        maxTotalSpeedKBps: Int = 0,
+        memoryBufferMB: Int = 0,
+        diskMediaLabel: String = "",
+        panProtocols: [PanKind: PanProtocolMode] = [:]
     ) -> String {
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         #if arch(arm64)
@@ -231,8 +298,17 @@ public enum DiagnosticsPack {
         lines.append("系统环境: macOS \(os) | \(arch)")
         lines.append("速度档位: \(speedTier.name) (上限 \(speedTier.ceiling))")
         lines.append("同时任务: \(concurrentTasks)")
+        lines.append("全局限速: \(maxTotalSpeedKBps > 0 ? "\(maxTotalSpeedKBps) KB/s" : "不限速")")
+        lines.append("写盘缓存: \(memoryBufferMB > 0 ? "\(memoryBufferMB) MB" : "自动")")
+        if !diskMediaLabel.isEmpty {
+            lines.append("目标磁盘: \(diskMediaLabel)")
+        }
         lines.append("下载目录: \(downloadDir.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
-        lines.append("四网盘并发: 夸克=\(panThreads[.quark] ?? 512) UC=\(panThreads[.uc] ?? 256) 阿里=\(panThreads[.aliyun] ?? 64) 迅雷=\(panThreads[.xunlei] ?? 16)")
+        lines.append("四网盘并发: 夸克=\(panThreads[.quark] ?? 512) UC=\(panThreads[.uc] ?? 256) 阿里=\(panThreads[.aliyun] ?? 64) 迅雷=\(panThreads[.xunlei] ?? 8)")
+        if !panProtocols.isEmpty {
+            let pStr = PanKind.allCases.map { "\($0.shortName)=\((panProtocols[$0] ?? .auto).name)" }.joined(separator: " ")
+            lines.append("协议策略: \(pStr)")
+        }
         lines.append("")
         lines.append("--- 最近运行日志（已自动脱敏） ---")
         for log in recentLogs.suffix(300) {

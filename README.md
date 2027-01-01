@@ -1,17 +1,53 @@
-# 鸽子下载 for macOS（GeZi-downloader-macOS）
+# 鸽子下载 for macOS Faster（GeZi-downloader-macOS-faster）
 
-> **原生 macOS 四网盘高速下载器** —— 夸克 / UC / 阿里云盘 / 迅雷云盘，
-> 基于原版 Windows 项目 [huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（v2.4.4）使用 **100% 原生 Swift（SwiftUI + AppKit + Network.framework + WebKit + Vision + CryptoKit）** 完整移植，**零外部第三方代码依赖**。
+> **原生 macOS 四网盘满速下载器（v2.5.1 引擎升级版）** —— 夸克 / UC / 阿里云盘 / 迅雷云盘。
+> 基于 [sumomoshinqi/GeZi-downloader-macOS](https://github.com/sumomoshinqi/GeZi-downloader-macOS)（v2.4.4 原生 Swift 移植版）演进，重点将原版 Windows [huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader) **v2.4.5 → v2.5.1** 的新一代下载引擎、多网盘协议修复与核心界面体验完整迁移至 **100% 原生 Swift（零第三方外部依赖）** 架构。
 
 <p align="center">
-  <img src="Resources/app-logo.png" width="120" alt="鸽子下载 for macOS">
+  <img src="Resources/app-logo.png" width="120" alt="鸽子下载 for macOS Faster">
 </p>
 <p align="center">
+  <img src="https://img.shields.io/badge/Version-v2.5.1-blue" alt="Version v2.5.1">
   <img src="https://img.shields.io/badge/macOS-14.0%2B-blue" alt="macOS 14+">
   <img src="https://img.shields.io/badge/Swift-5.9%2B-orange" alt="Swift 5.9+">
   <img src="https://img.shields.io/badge/Dependencies-0%20External-brightgreen" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-red" alt="AGPL-3.0-or-later">
 </p>
+
+---
+
+## 🎯 为什么要做这个版本？
+
+原 macOS 移植版基于 Windows `v2.4.4`，在实际使用中存在明显的**限速与带宽跑不满**问题（实测下载速度常常卡在 **10～20 MB/s** 左右）：
+- 旧版每片请求均走单次 `NWConnection` 短连接（`Connection: close`），高并发下握手损耗大且缺少 HTTP/2 连接池自适应；
+- 夸克 512 路并发在多任务场景下会被错误拆成 256 路；
+- 旧版慢速看门狗取消逻辑存在缺陷，无法真正驱逐拖后腿的慢连接；
+- 代理 / `URLSession` 通道采用逐字节读取循环，CPU 开销高且容易掉速。
+
+为此，本项目**重点迁移了 Windows 原版作者在 `v2.4.5` ～ `v2.5.1` 中打磨成熟的新一代下载引擎与核心稳定性改进**。在 macOS 实机验证中，同等网络环境下下载速度可从旧版的 **10 余 MB/s 提升至 ~100 MB/s 满速跑满带宽**。
+
+---
+
+## 🚀 本次从上游 v2.4.4 → v2.5.1 迁移的核心功能
+
+### 1. 新一代下载引擎与极致稳定性
+- **按 Host 自适应 H2 / H1 多连接池（`AdaptiveChunkTransport`）**：零第三方依赖原生实现多 `URLSession` HTTP/2 连接池 + `NWConnection` HTTP/1.1 通道，按域名自动识别 `H2 / H1` 协议（支持在设置页按网盘手动指定 `自动 / H1 / H2`），并重写 `URLSessionDataDelegate` 零拷贝块级流式传输。
+- **修复并发被腰斩与慢连接拖尾**：修复夸克 512 路误拆成 256 路的调度问题，统一并发上限为 **标准（512）/ 输出（1024）/ 超载（2048）** 三档；修复慢速看门狗无法真正取消分片流的 Bug。
+- **AIMD 整体限速判定与全局限速**：引入 `AdaptiveThrottleDetector`（均值/方差基线 + 两轮滞回）在触发网盘限速时自适应降并发并切分大尾片；新增持久化全局限速令牌桶（`GlobalRateLimiter`）与 2 秒平滑速度显示。
+- **卡 99% 收尾全方位保护**：新增 0 B/s 强制换连、收尾 8 KB / 16 KB 精细窃取与精确字节对账（`ChunkSplitAccounting`）、单任务 0 B/s 自动换链、产物级停滞看门狗、下载前磁盘空间检查、暂停前门禁、长度不符保留文件防死循环，以及连接类失败 **3 分钟 × 2 轮** 自动重试。
+- **1 秒诚实刷盘续传 & ETag 宽容**：先刷盘确认排空再写 `.geziresume`（附 CRC-32 校验与旧档归档），换 CDN 节点导致 ETag 变化时只要源文件指纹一致不再清空进度；支持直链与请求头加密落盘（`LinkSnapshot`），重新取链失败也能离线续传。
+- **物理盘 HDD 并发封顶与可配置写缓存**：按物理卷聚合限制机械硬盘并发（默认 32 路、仅向下收敛），支持手动指定盘型（自动 / SSD / HDD）与可配置内存写盘缓存（自动 / 64 / 128 / 256 / 512 MB）。
+
+### 2. 四网盘协议升级（夸克 & 阿里云盘重点强化）
+- **夸克网盘**：支持 `#/list/share/<fid>` 哈希子目录与参数提取码解析、多端点直链剩余有效期择优（过滤 `<10 分钟` 短命链接）、`__puus` 轮换回写账号库、中转目录与旧版 `GeZi临时转存_*` 清理、更新包先转存再下载完成才清理。
+- **阿里云盘**：新增全局单飞 `AliyunRefreshCoordinator` 防止并发刷新踩爆单次 `refresh_token`、三级取链回退（legacy → `domain_id` PDS → OpenAPI）、严格转存校验 + 根目录缓存 + 自适应轮询、异常/取消不泄漏临时文件夹、设备数上限明确提示与设备 ID 保护、每账号独立 `WKWebsiteDataStore` 续期与 `user_id` 校验。
+- **UC & 迅雷云盘**：UC 补齐 `~U_C...~` 口令与 Cookie 校验对齐；迅雷新增 6 段 `xlrec:` 隔离 Web/App OAuth、连续 2 次 400 续期止损、手动续期清冷却、续传复用 `SavedFid` 防重复转存、默认并发调整为 8 路。
+- **统一解析体验**：提取码输入框优先且自动从链接回填；三态分享探测（不再把提取码错误 / 412 / 限流 / 未登录误标为「已失效」）；历史与收藏脏数据自动清洗；百度网盘链接友好提示。
+
+### 3. 账号体系、任务队列与界面体验升级
+- **真实账号 ID 隔离与防串家**：通过 `AccountIdentity`（`aid > uid > pus > ctk`）去重归并账号，删除任意网盘账号绝不影响当前其他已登录网盘；登录页新增「当前状态」总览栏，Token 型网盘（阿里/迅雷）过期显示琥珀色 **「需续期」** 与一键 **「续期」** 按钮，Cookie 型网盘不误显续期；统一手动登录窗互斥防并发开窗。
+- **待取链队列与流式加载**：未轮到取链的任务即刻显示为「等待取链 / 正在取链」并写入未完成记录，重启后原地续传不重复；千级任务按 40 条/批流式加入不卡界面；任务页新增网盘+任务组二级分组与通栏底部状态栏（等待取链数、2 秒平滑总速、60 秒实时曲线、简单/详细日志切换）。
+- **浏览记忆与界面适配**：每家网盘记住上次浏览目录、消除切换网盘旧文件闪回、修复面包屑少一层；升级顶部灵动岛 + 独立右下角置顶通知条；设置页新增下载目录更改/打开、每网盘协议切换、全局限速、写盘缓存与机械盘播放器毛玻璃遮罩；更新弹窗支持 Markdown 渲染、10 分钟节流（失败亦计）、GitHub 限流网页回退与 GitHub / 夸克独立下载。
 
 ---
 
@@ -27,35 +63,6 @@
 
 ---
 
-## ✨ 核心特性
-
-### 高并发原生下载引擎
-- **强制 HTTP/1.1 独立连接池**：底层采用 Apple `Network.framework`（`NWConnection`）强制 ALPN 协商 `"http/1.1"`，避免 `URLSession` HTTP/2 多路复用导致单 TCP 被网盘 CDN 限速
-- **统一共写与磁头友好写合并**：POSIX `pwrite` 共享文件落盘，通过 IOKit 自动识别 SSD 与 HDD，内置有界合并写缓冲与背压（SSD 256 MB / HDD 512 MB）
-- **四网盘独立连接预算**：夸克默认 512 / UC 默认 256 / 阿里云盘默认 64 / 迅雷云盘默认 16，提供 **标准（512）/ 输出（1024）/ 超载（3000）** 三档速度档位
-- **动态分片窃取与同龄中位数看门狗**：支持分片动态二分窃取，消除下载尾延迟；自动驱逐慢速僵尸连接；永不丢弃半程已下载数据；Early EOF 严格判定重试
-- **原子断点续传与 403 动态续链**：`.geziresume` 通过 `fsync` + `rename` 原子写入，直链过期自动回调刷新直链继续下载；「取消」立即彻底清理本地残留
-- **快速 / 严格双模校验**：默认毫秒级结构与长度校验；严格模式支持多算法流式哈希校验（SHA-256 / SHA-1 / MD5）与 4 段随机 Range 抽样校验
-
-### 四网盘协议与多账号体验
-| 网盘 | 免转存下载 | 登录方式 | 协议要点 |
-|---|---|---|---|
-| **夸克网盘** | ✅ 支持 | 原生 App 扫码 / 内嵌登录 / 粘贴 Cookie | Apple BoringSSL TLS 1.3 原生直连，支持 `__puus` 自动续期 |
-| **UC 网盘** | ✅ 支持 | 内嵌登录 / 粘贴完整 Cookie | `pc-api.uc.cn`、`x-csrf-token`、`POST v2/detail` |
-| **阿里云盘** | ❌ 需转存（自动清理） | 内嵌登录 / 粘贴 `refresh_token` | 纯 Swift 256 位 `secp256k1` 设备会话签名、`driveMigrate`、SHA-1 校验 |
-| **迅雷云盘** | ❌ 需转存（自动清理） | 内嵌登录 / 短信登录 / 账号密码 / 令牌 | 10 轮 MD5 风控签名、`WKWebView` 自动采集 `captcha_token`、延时清理 |
-
-### macOS 原生体验
-- **凭证安全加密**：macOS Keychain + CryptoKit `AES-256-GCM` 加密持久化（无 Keychain 环境下自动降级为 `0600` 权限密钥文件）
-- **会话隔离内嵌登录**：四家网盘各自拥有独立 `WKWebsiteDataStore(forIdentifier:)`，互不干扰也不污染 Safari
-- **原生二维码识别**：基于 Apple `Vision` 与 `CoreImage`，支持 `⌘V` 粘贴截图、拖拽二维码图片或选择文件直接解析
-- **边下边播**：解析 MP4 尾部 `moov` 原子并优先预取，自动检测 **IINA / VLC** 并支持自定义 `.app` 播放器
-- **菜单栏常驻 + 悬浮小窗 + 防休眠**：支持 `NSStatusItem` 实时网速显示、`NSPanel` 置顶悬浮小窗与 `IOKit` 防休眠电源断言
-- **风控参谋与脱敏诊断**：基于 30 天衰减样本提示各网盘安全并发与红线；一键导出自动脱敏（隐藏 Cookie/Token/JWT）的诊断报告
-- **完整外观与交互**：浅色 / 深色 / 跟随系统；`⇧` / `⌘` 多选文件；直链导出支持 `aria2c`、`curl`、Motrix GUI、带文件名及纯直链 5 种格式
-
----
-
 ## 🖥 系统要求
 
 | 项目 | 要求 |
@@ -67,13 +74,13 @@
 
 ---
 
-## 🚀 安装与运行
+## 📦 安装与运行
 
 ### 方式一：下载预编译发行包（推荐）
 
-1. 前往 [Releases](https://github.com/sumomoshinqi/GeZi-downloader-macOS/releases) 下载对应架构的 `GeZi-v2.4.4-macos-arm64.dmg` 或 `.zip`
-2. 将 `GeZi.app` 拖入 `/Applications` 文件夹
-3. 首次打开若 macOS 提示「未验证的开发者」（开源自签名应用未购买 Apple 公证证书），请在终端执行：
+1. 前往 [Releases](https://github.com/zhaobeichen-cn/GeZi-downloader-macOS-faster/releases) 下载对应架构的 `GeZi-v2.5.1-macos-arm64.dmg` 或 `.zip`
+2. 将 `GeZi.app` 拖入 `/Applications` 文件夹（无缝兼容继承旧版 v2.4.4 本地配置与夸克登录态）
+3. 首次打开若 macOS 提示「未验证的开发者」，请在终端执行：
    ```bash
    xattr -dr com.apple.quarantine /Applications/GeZi.app
    ```
@@ -83,82 +90,51 @@
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/sumomoshinqi/GeZi-downloader-macOS.git
-cd GeZi-downloader-macOS
+git clone https://github.com/zhaobeichen-cn/GeZi-downloader-macOS-faster.git
+cd GeZi-downloader-macOS-faster
 
-# 2. 编译 Release 版本（要求 0 警告 0 错误）
+# 2. 编译 Release 版本（0 错误 0 警告）
 swift build -c release
 
-# 3. 运行全部自动化单元测试、协议契约测试与引擎集成测试
+# 3. 运行全部 37 项自动化单元测试、协议契约测试与下载引擎集成测试
 swift test
 
 # 4. 运行核心自检工具
 .build/release/gezi-probe selfcheck
 
-# 5. 直接运行 macOS 应用
-swift run -c release GeZi
-
-# 6. 打包 .app / .zip / .dmg + SHA256SUMS.txt + CycloneDX 1.5 SBOM
+# 5. 打包 .app / .zip / .dmg + SHA256SUMS.txt + CycloneDX 1.5 SBOM
 python3 tools/package_release.py --out artifacts
 ```
 
 ---
 
-## 🧱 项目结构
+## 🙏 特别致谢
 
-```text
-GeZi-downloader-macOS/
-├── Package.swift                       # SwiftPM 工程定义（零外部依赖）
-├── Sources/
-│   ├── GeZiCore/                       # 核心模型、纯 Swift secp256k1、Keychain 加密、调度与工具
-│   ├── GeZiProviders/                  # 夸克 / UC / 阿里云盘 / 迅雷四网盘协议、口令与二维码服务
-│   ├── GeZiDownloadEngine/             # HTTP/1.1 多连接引擎、共写缓冲、断点续传、MP4 moov、校验器
-│   ├── GeZiProbe/                      # 命令行自检与网盘连通性探测工具（gezi-probe）
-│   └── GeZiApp/                        # 原生 SwiftUI + AppKit 界面、菜单栏、悬浮小窗与 WKWebView 登录
-├── Tests/GeZiTests/                    # XCTest 单元测试、MockHttpServer 契约与下载引擎集成测试
-├── Resources/                          # Info.plist 与应用图标源图
-├── tools/package_release.py            # macOS 发布打包（.app/.zip/.dmg/SHA256/AGPL SBOM/隐私门禁）
-├── docs/                               # 架构说明、多网盘协议文档、测试与发布检查清单
-├── .github/workflows/build.yml         # macOS CI 门禁（构建 + 测试 + 打包）
-├── LICENSE                             # GNU Affero General Public License v3.0 全文
-├── THIRD-PARTY-NOTICES.md              # 上游声明、零依赖替代说明与开源致谢
-└── 使用手册.md                          # macOS 版完整中文使用手册
-```
+本项目的实现完全站在两位优秀开源作者的肩膀之上，在此致以诚挚感谢：
+
+- **Windows 原版作者 Yi Yuan（[huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)）**：感谢原作者持续迭代并开源如此扎实的高并发多网盘下载引擎（`v2.4.5` ～ `v2.5.1` 的 H2/H1 自适应架构、卡 99% 收尾保护、协议细节与账号隔离设计是本次满速突破的核心来源）。
+- **macOS 原生版原作者 sumomoshinqi（[sumomoshinqi/GeZi-downloader-macOS](https://github.com/sumomoshinqi/GeZi-downloader-macOS)）**：感谢原作者以零外部依赖的纯 Swift + SwiftUI + AppKit 架构完成了高质量的 macOS v2.4.4 初版移植（含纯 Swift `secp256k1`、Keychain 加密、菜单栏与悬浮小窗等），让后续向 v2.5.1 演进有了极其干净稳固的工程基础。
 
 ---
 
 ## 📜 许可证与版权声明
 
-本项目延续原版许可证，以 **GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）** 开源发布，完整条款见 [LICENSE](LICENSE)。
+本项目延续上游许可证，以 **GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）** 开源发布，完整条款见 [LICENSE](LICENSE)。
 
 ```text
-GeZi for macOS —— 多网盘下载器 (Multi-cloud downloader for macOS)
+GeZi for macOS Faster —— 多网盘下载器 (Multi-cloud downloader for macOS)
 Copyright (C) 2026 Yi Yuan (Original GeZi-downloader for Windows)
-Copyright (C) 2026 sumomoshinqi (macOS native port)
+Copyright (C) 2026 sumomoshinqi (macOS v2.4.4 native port)
+Copyright (C) 2026 zhaobeichen-cn (GeZi-downloader-macOS-faster v2.5.1 upgrades)
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
-
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU Affero General Public License for more details.
-
-You should have received a copy of the GNU Affero General Public License
-along with this program.  If not, see <https://www.gnu.org/licenses/agpl-3.0>.
 ```
 
-- 依据 **AGPL-3.0 第 5 条与第 13 条**：任何对本项目的修改、重新分发或作为网络服务对外提供，均必须以 AGPL-3.0（或更新版本）公开完整源代码并保留全部版权与修改声明。
-- 完整的上游声明、Apple 系统框架说明以及开源参考致谢（含 `huaotem-bot/GeZi-downloader`、`LinkSwift`、`YunX`、`wenxi`、`QuarkDownloader` 等）请参阅 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
-
----
+完整上游声明与零外部依赖说明请参阅 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## ⚠️ 免责声明
 
-1. 本项目**仅供学习与技术研究**使用。
-2. 本项目调用各网盘非公开客户端/网页接口，可能随网盘服务端变更而失效。
-3. 请勿将本软件用于**商业用途**，或用于**侵犯他人版权 / 违反服务条款**的行为。
-4. 使用者应自行承担因使用本软件产生的一切后果，原版作者与移植维护者均不承担任何责任。
-5. 下载内容的版权归原权利人所有，请严格遵守所在地区法律法规。
+本项目仅供个人学习与技术研究使用，请勿用于商业用途或侵犯他人版权与违反网盘服务条款的行为。

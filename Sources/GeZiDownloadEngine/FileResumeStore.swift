@@ -18,12 +18,24 @@
 import Foundation
 import GeZiCore
 
-/// Atomic `.geziresume` persistence using the exact upstream `GZRESUME 1` line format.
-/// Writes to a unique temporary file, calls `fsync`, and atomically `rename()`s into place
-/// so abrupt termination or power loss never leaves a corrupt or missing resume file.
+/// Atomic `.geziresume` persistence using the exact upstream `GZRESUME 1` line format,
+/// including `diag`, encrypted `linksnap`, trailing CRC-32/ISO-HDLC integrity check,
+/// and non-destructive stale archiving.
 public enum FileResumeStore {
     public static let magic = "GZRESUME"
     public static let fileExtension = ".geziresume"
+
+    private static let crc32Table: [UInt32] = {
+        var table = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+            }
+            table[i] = c
+        }
+        return table
+    }()
 
     public static func statePath(for destinationPath: String) -> String {
         destinationPath + fileExtension
@@ -31,8 +43,25 @@ public enum FileResumeStore {
 
     public static func load(for destinationPath: String) -> ResumeState? {
         let path = statePath(for: destinationPath)
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
-        let lines = text.components(separatedBy: .newlines)
+        guard let rawData = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let text = String(data: rawData, encoding: .utf8) else {
+            return nil
+        }
+
+        // Verify trailing CRC-32/ISO-HDLC if present (backward compatible with legacy files without crc)
+        let bodyText: String
+        if let (crcLineStart, expectedCrc) = findTrailingCrc(in: text) {
+            let prefixStr = String(text[..<crcLineStart])
+            let actualCrc = crc32Hex(Data(prefixStr.utf8))
+            guard actualCrc.caseInsensitiveCompare(expectedCrc) == .orderedSame else {
+                return nil
+            }
+            bodyText = prefixStr
+        } else {
+            bodyText = text
+        }
+
+        let lines = bodyText.components(separatedBy: .newlines)
         guard lines.count >= 3 else { return nil }
 
         let head = lines[0].trimmingCharacters(in: .whitespaces).split(separator: " ")
@@ -58,9 +87,21 @@ public enum FileResumeStore {
                 state.validator = decodeB64(rest)
             case "sourcekey":
                 state.sourceKey = decodeB64(rest)
+            case "diag":
+                state.diagnostics = decodeB64(rest)
+            case "linksnap":
+                state.linkSnapshot = rest
+            case "crc":
+                break
             case "saved":
-                if let epochMs = Int64(rest) {
-                    state.savedAtUtc = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
+                if let rawVal = Int64(rest) {
+                    // Handle both epoch ms (~1.7e12) and .NET ticks (~6.3e17)
+                    if rawVal > 100_000_000_000_000 {
+                        let unixSec = Double(rawVal - 621_355_968_000_000_000) / 10_000_000.0
+                        state.savedAtUtc = Date(timeIntervalSince1970: unixSec)
+                    } else {
+                        state.savedAtUtc = Date(timeIntervalSince1970: Double(rawVal) / 1000.0)
+                    }
                 }
             case "chunk":
                 let parts = rest.split(separator: " ")
@@ -77,22 +118,35 @@ public enum FileResumeStore {
         }
 
         state.chunks = chunks
+        if !state.isUsable() && state.coversAll() {
+            state.fillGapsWithPendingChunks()
+        }
         return state.isUsable() ? state : nil
     }
 
     public static func save(_ state: ResumeState, for destinationPath: String) {
         guard !state.chunks.isEmpty else { return }
         var lines: [String] = []
-        lines.reserveCapacity(state.chunks.count + 6)
+        lines.reserveCapacity(state.chunks.count + 9)
         lines.append("\(magic) \(state.version)")
         lines.append("total \(state.totalBytes)")
         lines.append("validator \(encodeB64(state.validator))")
         lines.append("sourcekey \(encodeB64(state.sourceKey))")
         lines.append("saved \(Int64(state.savedAtUtc.timeIntervalSince1970 * 1000))")
+        lines.append("diag \(encodeB64(state.diagnostics))")
+        if !state.linkSnapshot.isEmpty {
+            let cleanSnap = state.linkSnapshot.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
+            lines.append("linksnap \(cleanSnap)")
+        }
         for c in state.chunks {
             lines.append("chunk \(c.start) \(c.end) \(c.position)")
         }
-        let payload = Data((lines.joined(separator: "\n") + "\n").utf8)
+
+        let bodyString = lines.joined(separator: "\n") + "\n"
+        let bodyData = Data(bodyString.utf8)
+        let crc = crc32Hex(bodyData)
+        var payload = bodyData
+        payload.append(Data("crc \(crc)\n".utf8))
 
         let path = statePath(for: destinationPath)
         let tmp = "\(path).\(UUID().uuidString.replacingOccurrences(of: "-", with: "")).tmp"
@@ -105,7 +159,10 @@ public enum FileResumeStore {
             var written = 0
             while written < payload.count {
                 let n = Darwin.write(fd, base.advanced(by: written), payload.count - written)
-                if n <= 0 { return }
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return
+                }
                 written += n
             }
             wroteAll = (fsync(fd) == 0)
@@ -124,6 +181,74 @@ public enum FileResumeStore {
     public static func clear(for destinationPath: String) {
         let path = statePath(for: destinationPath)
         try? FileManager.default.removeItem(atPath: path)
+    }
+
+    /// Non-destructively archives a mismatched or stale `.geziresume` file to
+    /// `<dest>.geziresume.stale-yyyyMMddHHmmss` instead of deleting it.
+    @discardableResult
+    public static func archive(for destinationPath: String, reason: String = "") -> String? {
+        _ = reason
+        let path = statePath(for: destinationPath)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path) else { return nil }
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMddHHmmss"
+        let stamp = df.string(from: Date())
+
+        var target = "\(path).stale-\(stamp)"
+        var seq = 1
+        while fm.fileExists(atPath: target) {
+            target = "\(path).stale-\(stamp)-\(seq)"
+            seq += 1
+        }
+        do {
+            try fm.moveItem(atPath: path, toPath: target)
+            return target
+        } catch {
+            return nil
+        }
+    }
+
+    public static func crc32Hex(_ data: Data) -> String {
+        var crc: UInt32 = 0xFFFF_FFFF
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let count = raw.count
+            for i in 0..<count {
+                let idx = Int((crc ^ UInt32(ptr[i])) & 0xFF)
+                crc = crc32Table[idx] ^ (crc >> 8)
+            }
+        }
+        return String(format: "%08x", crc ^ 0xFFFF_FFFF)
+    }
+
+    private static func findTrailingCrc(in text: String) -> (String.Index, String)? {
+        guard !text.isEmpty else { return nil }
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            let ch = text[prev]
+            if ch == "\n" || ch == "\r" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        guard end > text.startIndex else { return nil }
+
+        var lineStart = text.startIndex
+        if let nl = text[..<end].lastIndex(of: "\n") {
+            lineStart = text.index(after: nl)
+        }
+        guard lineStart < end else { return nil }
+
+        let lastLine = text[lineStart..<end].trimmingCharacters(in: .whitespaces)
+        guard lastLine.hasPrefix("crc ") else { return nil }
+        let hex = String(lastLine.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+        guard hex.count == 8 else { return nil }
+        return (lineStart, hex)
     }
 
     private static func encodeB64(_ s: String) -> String {

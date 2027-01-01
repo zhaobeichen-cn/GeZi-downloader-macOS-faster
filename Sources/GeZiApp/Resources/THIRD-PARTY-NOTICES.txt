@@ -1,14 +1,15 @@
 # 第三方组件与上游致谢声明（Third-Party Notices）
 
-**鸽子下载 for macOS（GeZi-downloader-macOS）** 是基于原版 Windows 项目
-[huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（v2.4.4）
-的 macOS 原生 Swift 移植版。
+**鸽子下载 for macOS Faster（GeZi-downloader-macOS-faster）** 是基于
+[sumomoshinqi/GeZi-downloader-macOS](https://github.com/sumomoshinqi/GeZi-downloader-macOS)（v2.4.4 原生 Swift 移植版）
+并持续移植原版 Windows [huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader)（v2.5.1）核心引擎与功能改进的 macOS 原生下载器。
 
 > 本项目的源代码继续依据 **GNU Affero General Public License v3.0 or later（AGPL-3.0-or-later）**
 > 发布（全文见根目录 `LICENSE` 与应用内 `LICENSE.txt`）。
 >
 > - 原版版权：Copyright (C) 2026 Yi Yuan（Original GeZi-downloader for Windows）
-> - macOS 移植版版权：Copyright (C) 2026 sumomoshinqi（macOS native port）
+> - macOS v2.4.4 移植版版权：Copyright (C) 2026 sumomoshinqi（macOS native port）
+> - macOS v2.5.1 Faster 升级版权：Copyright (C) 2026 zhaobeichen-cn（v2.5.1 adaptive engine & macOS enhancements）
 
 ---
 
@@ -16,7 +17,8 @@
 
 | 项目 | 原作者 | 仓库地址 | 许可证 | 关系说明 |
 |---|---|---|---|---|
-| GeZi-downloader (Windows) | Yi Yuan | <https://github.com/huaotem-bot/GeZi-downloader> | AGPL-3.0-or-later | 上游原版项目（基于 v2.4.4 / commit `b6ff5f3` 移植为 macOS 原生 Swift 实现） |
+| GeZi-downloader (Windows) | Yi Yuan | <https://github.com/huaotem-bot/GeZi-downloader> | AGPL-3.0-or-later | 上游原版项目（本项目已迁移其 v2.4.5 ～ v2.5.1 下载引擎、协议修复与核心体验） |
+| GeZi-downloader-macOS | sumomoshinqi | <https://github.com/sumomoshinqi/GeZi-downloader-macOS> | AGPL-3.0-or-later | macOS 原生 Swift v2.4.4 初版移植基础仓库 |
 
 **修改说明（依据 AGPL-3.0 §5(a)）**：
 本仓库于 2026 年将原版基于 Windows `.NET Framework 4.8 + WPF` 的架构完整移植为 macOS 原生 SwiftPM 工程（SwiftUI + AppKit + Network.framework + WebKit + Vision + CoreImage + CryptoKit + Security + IOKit），移除了所有 Windows 专有依赖与二进制组件，并补充了 macOS 打包脚本、自动化测试与平台适配功能。所有源文件均保留原版权声明并标注 macOS 移植版修改版权，整体继续以 AGPL-3.0-or-later 开源。

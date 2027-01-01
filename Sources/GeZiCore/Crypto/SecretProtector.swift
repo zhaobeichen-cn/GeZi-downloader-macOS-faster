@@ -26,7 +26,8 @@ import Security
 /// permissions when running in headless/CI environments without Keychain access).
 public enum SecretProtector {
     private static let prefix = "gezi-mac-enc:v1:"
-    private static let keychainService = "com.sumomoshinqi.gezi-downloader.masterkey"
+    private static let keychainService = "com.zhaobeichen-cn.gezi-downloader-faster.masterkey"
+    private static let legacyKeychainService = "com.sumomoshinqi.gezi-downloader.masterkey"
     private static let keychainAccount = "credentials-aes256-key"
     private static let lock = NSLock()
     private static var cachedKey: SymmetricKey?
@@ -73,9 +74,17 @@ public enum SecretProtector {
         defer { lock.unlock() }
         if let k = cachedKey { return k }
 
-        // 1. Try macOS Keychain first
-        if let kcData = readKeychainKey(), kcData.count == 32 {
+        // 1. Try current macOS Keychain service first
+        if let kcData = readKeychainKey(service: keychainService), kcData.count == 32 {
             let key = SymmetricKey(data: kcData)
+            cachedKey = key
+            return key
+        }
+
+        // 1b. Backward-compatible migration from legacy v2.4.4 Keychain service
+        if let legacyData = readKeychainKey(service: legacyKeychainService), legacyData.count == 32 {
+            _ = saveKeychainKey(legacyData)
+            let key = SymmetricKey(data: legacyData)
             cachedKey = key
             return key
         }
@@ -97,10 +106,10 @@ public enum SecretProtector {
         return newKey
     }
 
-    private static func readKeychainKey() -> Data? {
+    private static func readKeychainKey(service: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: keychainAccount,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,

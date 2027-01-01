@@ -16,237 +16,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/agpl-3.0>.
 
 import Foundation
-import CryptoKit
-import Security
 import GeZiCore
-
-/// Xunlei Cloud Drive constants (Web + Android App protocols).
-public enum XunleiConstants {
-    public static let apiBase = "https://api-pan.xunlei.com"
-    public static let authBase = "https://xluser-ssl.xunlei.com"
-    public static let referer = "https://pan.xunlei.com/"
-    public static let origin = "https://pan.xunlei.com"
-
-    public static let apiUa =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-
-    public static let desktopUa =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-    public static let desktopSecChUa = "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""
-    public static let desktopSecChUaMobile = "?0"
-    public static let desktopSecChUaPlatform = "\"Windows\""
-
-    public static let clientVersion = "8.31.0.9726"
-    public static let captchaTokenHeader = "x-captcha-token"
-    public static let authorizationHeader = "Authorization"
-    public static let pageSize = 100
-
-    public static let shareRootPath = "/drive/v1/share"
-    public static let shareDetailPath = "/drive/v1/share/detail"
-    public static let shareRestorePath = "/drive/v1/share/restore"
-    public static let filesPath = "/drive/v1/files"
-    public static let batchDeletePath = "/drive/v1/files:batchDelete"
-    public static let notTrashedFilter = #"{"trashed":{"eq":false}}"#
-    public static let tempFolderName = "GeZi"
-
-    public static let deviceIdParam = "device_id"
-    public static let clientIdParam = "client_id"
-    public static let clientId = "Xqp0kJBXWhwaTpB6"
-    public static let webClientId = clientId
-
-    public static let appClientId = "Xp6vsxz_7IYVw2BB"
-    public static let appClientSecret = "Xp6vsy4tN9toTVdMSpomVdXpRmES"
-    public static let appVersion = "8.31.0.9726"
-    public static let appPackageName = "com.xunlei.downloadprovider"
-    public static let deviceSignSalt = "4034a062aaa22f906fca4fefe9fb3a3021"
-    public static let smsSdkVersion = "231500"
-    public static let passwordSdkVersion = "513006"
-
-    public static let appUa =
-        "ANDROID-com.xunlei.downloadprovider/8.31.0.9726 netWorkType/5G appid/40 " +
-        "deviceName/Xiaomi_M2004j7ac deviceModel/M2004J7AC OSVersion/12 " +
-        "protocolVersion/301 platformVersion/10 sdkVersion/512000 " +
-        "Oauth2Client/0.9 (Linux 4_14_186-perf-gddfs8vbb238b) (JAVA 0)"
-
-    public static let captchaSalts: [String] = [
-        "9uJNVj/wLmdwKrJaVj/omlQ",
-        "Oz64Lp0GigmChHMf/6TNfxx7O9PyopcczMsnf",
-        "Eb+L7Ce+Ej48u",
-        "jKY0",
-        "ASr0zCl6v8W4aidjPK5KHd1Lq3t+vBFf41dqv5+fnOd",
-        "wQlozdg6r1qxh0eRmt3QgNXOvSZO6q/GXK",
-        "gmirk+ciAvIgA/cxUUCema47jr/YToixTT+Q6O",
-        "5IiCoM9B1/788ntB",
-        "P07JH0h6qoM6TSUAK2aL9T5s2QBVeY9JWvalf",
-        "+oK0AN",
-    ]
-}
-
-/// Xunlei protocol signatures (`deviceSign`, 10-round MD5 `captchaSign`, and `xlrec:` packed web records).
-public enum XunleiProtocol {
-    public static let recordPrefix = "xlrec:"
-
-    public struct WebRecord: Equatable, Sendable {
-        public let accessToken: String
-        public let refreshToken: String
-        public let sub: String
-        public let deviceId: String
-        public let captchaToken: String
-
-        public init(accessToken: String, refreshToken: String, sub: String, deviceId: String, captchaToken: String) {
-            self.accessToken = accessToken
-            self.refreshToken = refreshToken
-            self.sub = sub
-            self.deviceId = deviceId
-            self.captchaToken = captchaToken
-        }
-    }
-
-    public static func buildRecord(
-        accessToken: String,
-        refreshToken: String,
-        sub: String,
-        deviceId: String,
-        captchaToken: String
-    ) -> String {
-        func clean(_ v: String) -> String {
-            v.replacingOccurrences(of: "|", with: "")
-                .replacingOccurrences(of: "\r", with: "")
-                .replacingOccurrences(of: "\n", with: "")
-                .trimmingCharacters(in: .whitespaces)
-        }
-        return recordPrefix + [accessToken, refreshToken, sub, deviceId, captchaToken].map(clean).joined(separator: "|")
-    }
-
-    public static func parseRecord(_ text: String) -> WebRecord? {
-        guard text.hasPrefix(recordPrefix) else { return nil }
-        let body = String(text.dropFirst(recordPrefix.count))
-        let parts = body.components(separatedBy: "|")
-        func at(_ i: Int) -> String { i < parts.count ? parts[i] : "" }
-        return WebRecord(
-            accessToken: at(0),
-            refreshToken: at(1),
-            sub: at(2),
-            deviceId: at(3),
-            captchaToken: at(4)
-        )
-    }
-
-    public static func newIdentifier() -> String {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        return bytes.map { String(format: "%02x", $0) }.joined()
-    }
-
-    public static func isIdentifier(_ value: String) -> Bool {
-        guard value.count == 32 else { return false }
-        return value.unicodeScalars.allSatisfy { s in
-            let v = s.value
-            return (v >= 0x30 && v <= 0x39) || (v >= 0x61 && v <= 0x66)
-        }
-    }
-
-    /// `"div101." + deviceId + md5(sha1(deviceId + appPackageName + salt))` (fixed 71 chars for 32-hex deviceId).
-    public static func deviceSign(deviceId: String) -> String {
-        let inner = deviceId + XunleiConstants.appPackageName + XunleiConstants.deviceSignSalt
-        let sha1Hex = sha1(inner)
-        return "div101.\(deviceId)\(md5(sha1Hex))"
-    }
-
-    /// 10-round chained MD5 signature prefixed with `"1."`.
-    public static func captchaSign(deviceId: String, timestamp: String) -> String {
-        var digest = XunleiConstants.appClientId + XunleiConstants.appVersion
-            + XunleiConstants.appPackageName + deviceId + timestamp
-        for salt in XunleiConstants.captchaSalts {
-            digest = md5(digest + salt)
-        }
-        return "1.\(digest)"
-    }
-
-    public static func peerId(for deviceId: String) -> String {
-        md5("gezi-peer:\(deviceId)")
-    }
-
-    public static func nowTimestamp() -> String {
-        String(Int64(Date().timeIntervalSince1970 * 1000))
-    }
-
-    public static func baseBody(deviceId: String, sdkVersion: String, creditKey: String = "") -> [String: Any] {
-        [
-            "protocolVersion": "301",
-            "sequenceNo": String(Int.random(in: 10_000_000...99_999_999)),
-            "platformVersion": "10",
-            "isCompressed": "0",
-            "appid": "40",
-            "clientVersion": XunleiConstants.appVersion,
-            "peerID": peerId(for: deviceId),
-            "appName": "ANDROID-" + XunleiConstants.appPackageName,
-            "sdkVersion": sdkVersion,
-            "devicesign": deviceSign(deviceId: deviceId),
-            "netWorkType": "WIFI",
-            "providerName": "NONE",
-            "deviceModel": "M2004J7AC",
-            "deviceName": "Xiaomi_M2004j7ac",
-            "OSVersion": "12",
-            "creditkey": creditKey,
-            "hl": "zh-CN",
-        ]
-    }
-
-    public static func sha1(_ text: String) -> String {
-        let dig = Insecure.SHA1.hash(data: Data(text.utf8))
-        return dig.map { String(format: "%02x", $0) }.joined()
-    }
-
-    public static func md5(_ text: String) -> String {
-        let dig = Insecure.MD5.hash(data: Data(text.utf8))
-        return dig.map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// Normalizes Xunlei cookie `deviceid` (`div101.<64hex>` -> first 32 chars after dot).
-    public static func normalizeCookieDeviceId(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        var d = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !d.isEmpty else { return nil }
-        if let dot = d.firstIndex(of: "."), d.count > 32 {
-            d = String(d[d.index(after: dot)...])
-        }
-        if d.count > 32 { d = String(d.prefix(32)) }
-        return d.isEmpty ? nil : d
-    }
-
-    /// Parses JavaScript `Date.parse`-compatible Xunlei `expires_at` strings
-    /// (both ISO8601 and `Sun Nov 15 2026 13:06:05 GMT+0800 (中国标准时间)`).
-    public static func parseJsExpiresAt(_ raw: String?) -> Date? {
-        guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: s) { return d }
-        iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: s) { return d }
-
-        // Strip trailing parenthesized timezone description e.g. "(中国标准时间)"
-        if let paren = s.firstIndex(of: "("), s.hasSuffix(")") {
-            s = String(s[..<paren]).trimmingCharacters(in: .whitespaces)
-        }
-        // Normalize "GMT+0800" -> "+0800"
-        s = s.replacingOccurrences(of: "GMT+", with: "+").replacingOccurrences(of: "GMT-", with: "-")
-        if s.hasSuffix("GMT") {
-            s = String(s.dropLast(3)).trimmingCharacters(in: .whitespaces) + " +0000"
-        }
-
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        for fmt in ["EEE MMM dd yyyy HH:mm:ss Z", "MMM dd yyyy HH:mm:ss Z", "yyyy-MM-dd HH:mm:ss Z"] {
-            df.dateFormat = fmt
-            if let d = df.date(from: s) { return d }
-        }
-        return nil
-    }
-}
 
 /// Xunlei account login & token refresh service (App SMS / Password + Web refresh_token renewal).
 public final class XunleiLoginService {
@@ -266,6 +36,19 @@ public final class XunleiLoginService {
     private var smsToken: String = ""
     private var pendingMobile: String = ""
     public private(set) var lastError: String = ""
+    public private(set) var lastHttpStatus: Int = 0
+    public private(set) var lastErrorCode: String = ""
+
+    /// True when the last auth failure was an explicit server rejection (HTTP 400 / `invalid_grant`).
+    public var lastErrorIsHardRejected: Bool {
+        if lastHttpStatus == 400 { return true }
+        let lowCode = lastErrorCode.lowercased()
+        let lowErr = lastError.lowercased()
+        return lowCode.contains("invalid_grant")
+            || lowCode.contains("invalid_token")
+            || lowErr.contains("invalid_grant")
+            || lowErr.contains("invalid refresh")
+    }
 
     public init(deviceId: String? = nil, authBase: String? = nil) {
         if let dev = deviceId, XunleiProtocol.isIdentifier(dev) {
@@ -296,7 +79,7 @@ public final class XunleiLoginService {
     }
 
     public func sendSms(mobile: String) async -> Bool {
-        lastError = ""
+        resetError()
         creditKey = ""
         smsToken = ""
         guard Self.isMobile(mobile) else {
@@ -313,6 +96,7 @@ public final class XunleiLoginService {
             let err = PanJson.asString(PanJson.get(res, "error")) ?? ""
             let ck = PanJson.asString(PanJson.get(res, "creditkey")) ?? ""
             guard (errCode.isEmpty || errCode == "0") && (err.isEmpty || err == "success") && !ck.isEmpty else {
+                lastErrorCode = err.isEmpty ? errCode : err
                 lastError = describe(res, fallback: "短信发送失败，请稍后重试。")
                 return false
             }
@@ -327,7 +111,7 @@ public final class XunleiLoginService {
     }
 
     public func verifySms(code: String) async -> LoginResult? {
-        lastError = ""
+        resetError()
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 4 && trimmed.count <= 8 else {
             lastError = "请输入正确的短信验证码。"
@@ -352,7 +136,7 @@ public final class XunleiLoginService {
     }
 
     public func loginWithPassword(userName: String, password: String) async -> LoginResult? {
-        lastError = ""
+        resetError()
         let account = userName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !account.isEmpty, !password.isEmpty else {
             lastError = "请输入账号和密码。"
@@ -374,7 +158,7 @@ public final class XunleiLoginService {
     }
 
     public func refreshAppToken(_ refreshToken: String) async -> LoginResult? {
-        lastError = ""
+        resetError()
         guard !refreshToken.isEmpty, let url = URL(string: authBase + "/v1/auth/token") else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = "POST"
@@ -398,7 +182,7 @@ public final class XunleiLoginService {
     }
 
     public func refreshWebToken(_ refreshToken: String, webDeviceId: String) async -> LoginResult? {
-        lastError = ""
+        resetError()
         guard !refreshToken.isEmpty, let url = URL(string: authBase + "/v1/auth/token") else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = "POST"
@@ -422,18 +206,29 @@ public final class XunleiLoginService {
         return await parseRefreshResponse(req: req, fallbackRefreshToken: refreshToken)
     }
 
+    private func resetError() {
+        lastError = ""
+        lastHttpStatus = 0
+        lastErrorCode = ""
+    }
+
     private func parseRefreshResponse(req: URLRequest, fallbackRefreshToken: String) async -> LoginResult? {
         do {
             let (data, resp) = try await session.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            lastHttpStatus = code
             let obj = PanJson.deserialize(data)
+            let errCode = PanJson.asString(PanJson.get(obj, "error"))
+                ?? PanJson.asString(PanJson.get(obj, "errorCode")) ?? ""
             guard (200..<300).contains(code), let obj else {
+                lastErrorCode = errCode
                 lastError = "刷新迅雷令牌失败（HTTP \(code)）：\(describe(obj, fallback: "服务端未给出原因"))"
                 return nil
             }
             let at = PanJson.asString(PanJson.get(obj, "access_token")) ?? PanJson.asString(PanJson.get(obj, "accessToken")) ?? ""
             let rt = PanJson.asString(PanJson.get(obj, "refresh_token")) ?? PanJson.asString(PanJson.get(obj, "refreshToken")) ?? ""
             guard !at.isEmpty else {
+                lastErrorCode = errCode
                 lastError = describe(obj, fallback: "刷新迅雷令牌失败。")
                 return nil
             }
@@ -451,6 +246,7 @@ public final class XunleiLoginService {
         let verifyType = PanJson.asString(PanJson.get(login, "verifyType")) ?? ""
 
         guard (errCode == "0" || errCode.isEmpty || err == "success") && !sessionId.isEmpty else {
+            lastErrorCode = err.isEmpty ? errCode : err
             if err == "review_panel" || errCode == "1007" || !verifyType.isEmpty {
                 lastError = "迅雷要求安全验证，请改用「内嵌登录」。"
             } else {
@@ -517,11 +313,12 @@ public final class XunleiLoginService {
 
         let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        lastHttpStatus = status
         if status == 408 || status == 429 || status >= 500 {
-            throw PanApiError("迅雷登录服务暂不可用（HTTP \(status)）")
+            throw PanApiError("迅雷登录服务暂不可用（HTTP \(status)）", httpStatus: status)
         }
         guard let obj = PanJson.deserialize(data) else {
-            throw PanApiError("迅雷登录响应无法解析（HTTP \(status)）")
+            throw PanApiError("迅雷登录响应无法解析（HTTP \(status)）", httpStatus: status)
         }
         return obj
     }
@@ -529,45 +326,98 @@ public final class XunleiLoginService {
     private func describe(_ res: Any?, fallback: String) -> String {
         let m = PanJson.asString(PanJson.get(res, "errorDesc"))
             ?? PanJson.asString(PanJson.get(res, "error_description"))
-            ?? PanJson.asString(PanJson.get(res, "message")) ?? ""
+            ?? PanJson.asString(PanJson.get(res, "message"))
+            ?? PanJson.asString(PanJson.get(res, "error")) ?? ""
         return m.isEmpty ? fallback : m
     }
 }
 
-/// Xunlei Cloud Drive provider with automatic captcha_token recovery, JWT aud/sub extraction,
-/// share listing & restore-to-GeZi transfer flow, and accelerated PLAY direct links.
-public final class XunleiClient: PanProvider {
+private struct XunleiCaptchaDeferredError: Error {}
+
+/// Xunlei Cloud Drive provider with one-shot 401 auto-renewal, strict App vs Web captcha routing,
+/// JWT aud/sub isolation, share directUrl bypass, `/GeZi` duplicate reuse, `file_restore_own` support,
+/// trash-before-batchDelete cleanup, and legacy temp folder pruning.
+public final class XunleiClient: PanProvider, PanLegacyTempCleaner {
     private let session: URLSession
     private let apiBase: String
     private let authBase: String
-    private let panToken: String
 
     private let lock = NSLock()
+    private var _panToken: String
     private var _captchaToken: String
+    private var _refreshToken: String
+    private var _webRefreshToken: String
     private var _deviceId: String
+    private var _appDeviceId: String
     private var _clientId: String = ""
     private var _userId: String = ""
     private var _accountName: String = ""
     private var _avatarUrl: String = ""
     private var _lastError: String = ""
     private var _lastCaptchaError: String = ""
+    private var _loginState: PanLoginState = .unknown
+    private var _tokenRenewTried: Bool = false
+    private var _lastRenewedOldPanToken: String = ""
+    private var _deferCaptcha: Bool = false
+    private var _captchaDeferred: Bool = false
     private var sharePassCodeTokens: [String: String] = [:]
+    private var shareDirectUrls: [String: String] = [:]
 
     /// Optional UI-injected WKWebView web-captcha fetcher `(clientId) -> (captcha, deviceId, altDeviceId)`.
     public var captchaRefresher: ((String) async -> (captcha: String?, deviceId: String?, altDeviceId: String?))?
+
+    /// Optional per-instance callback invoked `(oldPanToken, newAccess, newRefresh, fromWeb)` on auto-renewal.
+    public var onTokenRenewed: ((String, String, String, Bool) -> Void)?
+
+    private static let callbackLock = NSLock()
+    private static var _tokenRenewed: (@Sendable (String, String, String, Bool) -> Void)?
+    private static var _captchaInvalidated: (@Sendable () -> Void)?
+
+    /// Process-wide callback invoked `(oldPanToken, newAccess, newRefresh, fromWeb)` whenever 401 auto-renewal succeeds.
+    public static var tokenRenewed: (@Sendable (String, String, String, Bool) -> Void)? {
+        get { callbackLock.withLock { _tokenRenewed } }
+        set { callbackLock.withLock { _tokenRenewed = newValue } }
+    }
+
+    /// Process-wide callback invoked when the server rejects a cached web `captcha_token`.
+    public static var captchaInvalidated: (@Sendable () -> Void)? {
+        get { callbackLock.withLock { _captchaInvalidated } }
+        set { callbackLock.withLock { _captchaInvalidated = newValue } }
+    }
 
     public init(
         panToken: String = "",
         captchaToken: String = "",
         deviceId: String = "",
         apiBase: String? = nil,
-        authBase: String? = nil
+        authBase: String? = nil,
+        refreshToken: String = "",
+        webRefreshToken: String = "",
+        appDeviceId: String = ""
     ) {
-        self.panToken = panToken
+        self._panToken = panToken
         self._captchaToken = captchaToken
-        self._deviceId = deviceId
+        self._refreshToken = refreshToken
+        self._webRefreshToken = webRefreshToken
         self.apiBase = (apiBase?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) ?? XunleiConstants.apiBase
         self.authBase = (authBase?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) ?? XunleiConstants.authBase
+
+        // Preserve dotted web deviceId (`wdi10.<64hex>`) for web captcha matching; normalize bare 32-hex IDs.
+        let normalizedDev = XunleiProtocol.normalizeDeviceId(deviceId)
+        if !deviceId.isEmpty && deviceId.contains(".") {
+            self._deviceId = deviceId
+        } else {
+            self._deviceId = normalizedDev ?? deviceId
+        }
+
+        var resolvedAppDev = XunleiProtocol.normalizeDeviceId(appDeviceId) ?? appDeviceId
+        if !XunleiProtocol.isIdentifier(resolvedAppDev) && !XunleiProtocol.isIdentifier(self._deviceId) {
+            resolvedAppDev = XunleiProtocol.newIdentifier()
+        }
+        self._appDeviceId = resolvedAppDev
+        if self._deviceId.isEmpty && XunleiProtocol.isIdentifier(resolvedAppDev) {
+            self._deviceId = resolvedAppDev
+        }
 
         let cfg = NetworkProxyOptions.makeSessionConfiguration(timeout: 60, maxConnectionsPerHost: 32, acceptCookies: false)
         self.session = URLSession(configuration: cfg)
@@ -592,23 +442,53 @@ public final class XunleiClient: PanProvider {
         )
     }
 
-    public var isLoggedIn: Bool { !panToken.isEmpty }
+    public var isLoggedIn: Bool { lock.withLock { !_panToken.isEmpty } }
     public var accountName: String { lock.withLock { _accountName } }
+    public var accountId: String { resolveUserId() }
     public var avatarUrl: String { lock.withLock { _avatarUrl } }
     public var lastError: String { lock.withLock { _lastError } }
+    public var loginState: PanLoginState { lock.withLock { _loginState } }
     public var currentDeviceId: String { lock.withLock { _deviceId } }
     public var currentCaptchaToken: String { lock.withLock { _captchaToken } }
+    public var currentPanToken: String { lock.withLock { _panToken } }
+    public var currentWebRefreshToken: String { lock.withLock { _webRefreshToken } }
+    public var currentAppRefreshToken: String { lock.withLock { _refreshToken } }
+    public var lastRenewedOldPanToken: String { lock.withLock { _lastRenewedOldPanToken } }
+
+    /// When true, `validate()` treats a captcha challenge as valid without opening a WebView; captcha is deferred to actual API use.
+    public var deferCaptcha: Bool {
+        get { lock.withLock { _deferCaptcha } }
+        set { lock.withLock { _deferCaptcha = newValue } }
+    }
+
+    public var captchaDeferred: Bool {
+        lock.withLock { _captchaDeferred }
+    }
 
     public func setCaptchaToken(_ token: String) {
         lock.withLock { _captchaToken = token }
     }
 
+    public func setAccountProfile(accountName: String, avatarUrl: String) {
+        lock.withLock {
+            if !accountName.isEmpty { _accountName = accountName }
+            if !avatarUrl.isEmpty { _avatarUrl = avatarUrl }
+        }
+    }
+
     // MARK: - Validate & Quota
 
     public func validate() async -> (ok: Bool, nick: String) {
-        guard !panToken.isEmpty else {
-            lock.withLock { _lastError = "缺少 pan_token" }
+        guard isLoggedIn else {
+            lock.withLock {
+                _lastError = "缺少 pan_token"
+                _loginState = .expired
+            }
             return (false, "")
+        }
+        lock.withLock {
+            _loginState = .unknown
+            _captchaDeferred = false
         }
         do {
             let res = try await getJson(url: apiBase + "/drive/v1/about", query: fileQuery())
@@ -618,39 +498,67 @@ public final class XunleiClient: PanProvider {
             let err = PanJson.asString(PanJson.get(res, "error_description"))
                 ?? PanJson.asString(PanJson.get(res, "error")) ?? ""
             if !err.isEmpty && name.isEmpty {
-                lock.withLock { _lastError = err }
+                let verdict = PanLoginClassifier.classify(message: err)
+                lock.withLock {
+                    _lastError = err
+                    _loginState = verdict.state
+                }
                 return (false, "")
             }
             let user = PanJson.get(res, "user")
             let avatar = PanJson.asString(PanJson.get(res, "icon"))
                 ?? PanJson.asString(PanJson.get(res, "avatar"))
+                ?? PanJson.asString(PanJson.get(res, "avatar_url"))
+                ?? PanJson.asString(PanJson.get(res, "portrait"))
                 ?? PanJson.asString(PanJson.get(user, "icon"))
-                ?? PanJson.asString(PanJson.get(user, "avatar")) ?? ""
+                ?? PanJson.asString(PanJson.get(user, "avatar"))
+                ?? PanJson.asString(PanJson.get(user, "avatar_url"))
+                ?? PanJson.asString(PanJson.get(user, "portrait")) ?? ""
             let finalNick = name.isEmpty ? "迅雷用户" : name
             lock.withLock {
                 _accountName = finalNick
                 _avatarUrl = avatar
                 _lastError = ""
+                _loginState = .valid
             }
             return (true, finalNick)
+        } catch is XunleiCaptchaDeferredError {
+            let nick: String = lock.withLock {
+                _lastError = ""
+                if _accountName.isEmpty { _accountName = "迅雷用户" }
+                _loginState = .valid
+                return _accountName
+            }
+            return (true, nick)
         } catch {
             let msg = error.localizedDescription
+            let verdict = PanLoginClassifier.classify(error: error)
             if msg.lowercased().contains("captcha") || msg.contains("验证码") {
                 if (try? await listOwnDir(parentId: "")) != nil {
-                    lock.withLock {
+                    let nick: String = lock.withLock {
                         _lastError = ""
                         if _accountName.isEmpty { _accountName = "迅雷用户" }
+                        _loginState = .valid
+                        return _accountName
                     }
-                    return (true, accountName)
+                    return (true, nick)
                 }
+                lock.withLock {
+                    _lastError = msg
+                    _loginState = .unknown
+                }
+                return (false, "")
             }
-            lock.withLock { _lastError = msg }
+            lock.withLock {
+                _lastError = msg
+                _loginState = verdict.state
+            }
             return (false, "")
         }
     }
 
     public func getSpace() async -> PanSpaceInfo {
-        guard !panToken.isEmpty else { return PanSpaceInfo() }
+        guard isLoggedIn else { return PanSpaceInfo() }
         do {
             let res = try await getJson(url: apiBase + "/drive/v1/about", query: fileQuery())
             var total = PanJson.asInt64(PanJson.getPath(res, "quota", "limit"))
@@ -708,9 +616,19 @@ public final class XunleiClient: PanProvider {
             let res = try await getJson(url: url, query: query)
             if isRoot {
                 let status = PanJson.asString(PanJson.get(res, "share_status")) ?? ""
-                if status == "PASS_CODE_EMPTY" { throw PanApiError("该迅雷分享需要提取码，请在提取码框中填写。") }
-                if status == "PASS_CODE_NEED" { throw PanApiError("该迅雷分享需要提取码。") }
-                if status == "PASS_CODE_ERROR" { throw PanApiError("迅雷分享提取码错误。") }
+                if status == "PASS_CODE_EMPTY" || status == "PASS_CODE_NEED" {
+                    throw PasscodeRequiredError("该迅雷分享需要提取码，请在提取码框中填写。", isWrongPasscode: false)
+                }
+                if status == "PASS_CODE_ERROR" {
+                    throw PasscodeRequiredError("迅雷分享提取码错误。", isWrongPasscode: true)
+                }
+                if !status.isEmpty && status.caseInsensitiveCompare("OK") != .orderedSame {
+                    let statusText = PanJson.asString(PanJson.get(res, "share_status_text")) ?? ""
+                    if status == "SENSITIVE_RESOURCE" {
+                        throw PanApiError("该迅雷分享涉及敏感资源，无法访问。", code: "SENSITIVE_RESOURCE")
+                    }
+                    throw PanApiError("迅雷分享已失效\(statusText.isEmpty ? "。" : "：\(statusText)")", code: status)
+                }
                 if let pct = PanJson.asString(PanJson.get(res, "pass_code_token")), !pct.isEmpty {
                     lock.withLock { sharePassCodeTokens[shareRef.shareId] = pct }
                 }
@@ -725,7 +643,7 @@ public final class XunleiClient: PanProvider {
 
             var added = 0
             for it in files {
-                let e = normalizeEntry(it)
+                let e = normalizeEntry(it, recordDirectUrl: true)
                 if !e.fid.isEmpty && !seen.insert(e.fid).inserted { continue }
                 merged.append(e)
                 added += 1
@@ -738,7 +656,7 @@ public final class XunleiClient: PanProvider {
 
     public func probeShare(shareRef: PanShareRef) async -> ShareProbeResult {
         guard !shareRef.shareId.isEmpty else {
-            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空")
+            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空", reasonKind: .temporarilyUnavailable)
         }
         do {
             let query: [String: String] = [
@@ -751,26 +669,42 @@ public final class XunleiClient: PanProvider {
             ]
             let res = try await getJson(url: apiBase + XunleiConstants.shareRootPath, query: query)
             let status = PanJson.asString(PanJson.get(res, "share_status")) ?? ""
-            if status == "PASS_CODE_ERROR" { return ShareProbeResult(status: .invalid, reason: "提取码不对") }
+            if status == "PASS_CODE_ERROR" {
+                return ShareProbeResult(status: .unknown, reason: "提取码不对，暂时判断不了", reasonKind: .passcodeWrong)
+            }
             if status == "PASS_CODE_EMPTY" || status == "PASS_CODE_NEED" {
-                return ShareProbeResult(status: .unknown, reason: "需要提取码才能判断")
+                return ShareProbeResult(status: .unknown, reason: "需要提取码才能判断", reasonKind: .passcodeRequired)
             }
-            let err = PanJson.asString(PanJson.get(res, "error_description")) ?? PanJson.asString(PanJson.get(res, "error")) ?? ""
-            if !err.isEmpty && PanJson.asArray(PanJson.get(res, "files")) == nil {
-                return ShareProbeResult(status: .invalid, reason: "链接已失效")
+            if !status.isEmpty && status.caseInsensitiveCompare("OK") != .orderedSame {
+                let statusText = PanJson.asString(PanJson.get(res, "share_status_text")) ?? ""
+                if status == "SENSITIVE_RESOURCE" {
+                    return ShareProbeResult(status: .invalid, reason: "分享内容涉及敏感资源，无法访问", reasonKind: .invalidShare)
+                }
+                return ShareProbeResult(
+                    status: .invalid,
+                    reason: statusText.isEmpty ? "链接已失效" : statusText,
+                    reasonKind: .invalidShare
+                )
             }
-            return ShareProbeResult(status: .alive)
-        } catch let err as PanApiError {
-            let m = err.message
-            if m.contains("提取码") || m.lowercased().contains("pass_code") {
-                return ShareProbeResult(status: .invalid, reason: "提取码不对")
+
+            let err = PanJson.asString(PanJson.get(res, "error_description"))
+                ?? PanJson.asString(PanJson.get(res, "message"))
+                ?? PanJson.asString(PanJson.get(res, "error")) ?? ""
+            if !err.isEmpty
+                && PanJson.asArray(PanJson.get(res, "files")) == nil
+                && PanJson.asArray(PanJson.get(res, "list")) == nil {
+                if ShareProbeClassifier.looksInvalidByWording(err) {
+                    return ShareProbeResult(status: .invalid, reason: "链接已失效", reasonKind: .invalidShare)
+                }
+                return ShareProbeResult(
+                    status: .unknown,
+                    reason: "迅雷云盘暂时判断不了，过会儿再试",
+                    reasonKind: .temporarilyUnavailable
+                )
             }
-            if m.contains("失效") || m.contains("不存在") || m.contains("取消") {
-                return ShareProbeResult(status: .invalid, reason: "链接已失效")
-            }
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeResult(status: .alive, reason: "", reasonKind: .none)
         } catch {
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeClassifier.from(error: error)
         }
     }
 
@@ -803,43 +737,135 @@ public final class XunleiClient: PanProvider {
             pct = lock.withLock { sharePassCodeTokens[shareRef.shareId] ?? "" }
         }
 
-        let tempFolderId = try await ensureTempFolder()
         var results: [DownloadLink] = []
+        var pending: [PanFileEntry] = []
+        let nowUnix = Int64(Date().timeIntervalSince1970)
+
+        // Direct URL bypass when fresh (zero-transfer optimization from share listing).
+        for f in files {
+            if let direct = lock.withLock({ shareDirectUrls[f.fid] }), !direct.isEmpty {
+                let exp = LinkQuality.expiresUnix(direct)
+                if exp == 0 || (exp - nowUnix) >= LinkQuality.shortLifetimeSeconds {
+                    results.append(DownloadLink(
+                        fid: f.fid,
+                        downloadUrl: direct,
+                        name: f.name,
+                        size: f.size,
+                        md5: Self.normalizeMd5OrNull(f.md5),
+                        sha1: f.sha1,
+                        sha256: f.sha256,
+                        urlExpiresUnix: exp
+                    ))
+                    continue
+                }
+            }
+            pending.append(f)
+        }
+        if pending.isEmpty {
+            return results
+        }
+
         var trash: [String] = []
-        var handedOff = false
+        var handedOffIds = Set<String>()
         var lastErr: String?
 
         defer {
-            if !handedOff && !trash.isEmpty {
-                let toClean = trash
-                Task { [weak self] in await self?.cleanupStored(ids: toClean) }
+            let orphans = trash.filter { !handedOffIds.contains($0) }
+            if !orphans.isEmpty {
+                let client = self
+                Task.detached(priority: .utility) {
+                    await client.cleanupStored(ids: orphans)
+                }
             }
         }
 
-        for f in files {
+        let tempFolderId = try await ensureTempFolder()
+
+        // Inspect existing /GeZi entries to reuse already-transferred copies instead of duplicating.
+        var existingByName: [String: String] = [:]
+        var existingByNameOnly: [String: String] = [:]
+        if let listing = try? await listOwnDir(parentId: tempFolderId) {
+            for e in listing where !e.isDir && !e.fid.isEmpty && !e.name.isEmpty {
+                let key = "\(e.name)|\(e.size)"
+                if existingByName[key] == nil {
+                    existingByName[key] = e.fid
+                }
+                if existingByNameOnly[e.name] == nil {
+                    existingByNameOnly[e.name] = e.fid
+                }
+            }
+        }
+
+        for f in pending {
+            try Task.checkCancellation()
             do {
-                guard let storedId = try await restoreShareFile(shareRef: shareRef, passCodeToken: pct, file: f, parentId: tempFolderId),
-                      !storedId.isEmpty else {
+                var reused = false
+                var ownFile = false
+                var storedId: String? = nil
+
+                let lookupKey = "\(f.name)|\(f.size > 0 ? f.size : 0)"
+                if !f.name.isEmpty, let hit = existingByName.removeValue(forKey: lookupKey) {
+                    storedId = hit
+                    reused = true
+                    existingByNameOnly.removeValue(forKey: f.name)
+                } else if !f.name.isEmpty, f.size <= 0, let hit = existingByNameOnly.removeValue(forKey: f.name) {
+                    storedId = hit
+                    reused = true
+                }
+
+                if storedId == nil || storedId!.isEmpty {
+                    do {
+                        storedId = try await restoreShareFile(shareRef: shareRef, passCodeToken: pct, file: f, parentId: tempFolderId)
+                        if let sid = storedId, !sid.isEmpty {
+                            trash.append(sid)
+                        }
+                    } catch where Self.isRestoreOwnError(error) {
+                        // Xunlei refuses restoring your own share into your own drive; fetch detail directly by original fid.
+                        ownFile = true
+                    }
+                }
+
+                if !ownFile && (storedId == nil || storedId!.isEmpty) {
                     lastErr = "「\(f.name)」转存后未返回文件 ID"
                     continue
                 }
-                trash.append(storedId)
-                let detail = try await fetchFileDetail(fid: storedId)
-                guard let url = extractDownloadUrl(detail), !url.isEmpty else {
+                let detailId = ownFile ? f.fid : (storedId ?? "")
+                guard !detailId.isEmpty else {
+                    lastErr = "「\(f.name)」取直链失败：文件 ID 为空"
+                    continue
+                }
+
+                let detail = try await fetchFileDetail(fid: detailId)
+                guard let url = Self.extractDownloadUrl(detail), !url.isEmpty else {
                     lastErr = "「\(f.name)」未返回直链"
                     continue
                 }
+
+                let resolvedMd5 = Self.normalizeMd5OrNull(f.md5)
+                    ?? Self.normalizeMd5OrNull(PanJson.asString(PanJson.get(detail, "hash")))
+                let effectiveStoredId: String? = (ownFile || reused) ? nil : storedId
+                let effectiveStoredFileId: String? = ownFile ? nil : storedId
+                let effectiveReusedId: String? = (!ownFile && reused) ? storedId : nil
+
                 results.append(DownloadLink(
                     fid: f.fid,
                     downloadUrl: url,
                     name: f.name,
                     size: f.size > 0 ? f.size : PanJson.asInt64(PanJson.get(detail, "size")),
-                    md5: f.md5 ?? PanJson.asString(PanJson.get(detail, "hash")),
+                    md5: resolvedMd5,
                     sha1: f.sha1,
                     sha256: f.sha256,
-                    storedId: storedId
+                    storedId: effectiveStoredId,
+                    storedFileId: effectiveStoredFileId,
+                    storedIdIsFolder: false,
+                    reusedStoredId: effectiveReusedId,
+                    urlExpiresUnix: LinkQuality.expiresUnix(url)
                 ))
-                handedOff = true
+                if let handed = effectiveStoredId, !handed.isEmpty {
+                    handedOffIds.insert(handed)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 lastErr = "「\(f.name)」取直链失败：\(error.localizedDescription)"
             }
@@ -853,31 +879,37 @@ public final class XunleiClient: PanProvider {
 
     public func getOwnDownloadLinks(files: [PanFileEntry]) async throws -> [DownloadLink] {
         guard !files.isEmpty else { return [] }
+        try PanLoginGuard.requireLogin(kind: .xunlei, isLoggedIn: isLoggedIn, action: "获取自有文件直链")
         var results: [DownloadLink] = []
         for f in files {
             let detail = try await fetchFileDetail(fid: f.fid)
-            guard let url = extractDownloadUrl(detail), !url.isEmpty else { continue }
+            guard let url = Self.extractDownloadUrl(detail), !url.isEmpty else { continue }
+            let resolvedMd5 = Self.normalizeMd5OrNull(f.md5)
+                ?? Self.normalizeMd5OrNull(PanJson.asString(PanJson.get(detail, "hash")))
             results.append(DownloadLink(
                 fid: f.fid,
                 downloadUrl: url,
                 name: f.name,
                 size: f.size,
-                md5: f.md5 ?? PanJson.asString(PanJson.get(detail, "hash")),
+                md5: resolvedMd5,
                 sha1: f.sha1,
-                sha256: f.sha256
+                sha256: f.sha256,
+                urlExpiresUnix: LinkQuality.expiresUnix(url)
             ))
         }
         return results
     }
 
     public func listOwnDir(parentId: String) async throws -> [PanFileEntry] {
-        guard !panToken.isEmpty else { throw PanApiError("迅雷云盘未登录：缺少 pan_token。") }
+        guard isLoggedIn else { throw PanApiError("迅雷云盘未登录：缺少 pan_token。", code: "LOGIN_REQUIRED", httpStatus: 401) }
         var result: [PanFileEntry] = []
         var offset: Int64 = 0
         var pageToken = ""
+        var triedRenew = false
         let parent = (parentId.isEmpty || parentId == "0") ? "" : parentId
 
-        for page in 0..<200 {
+        var page = 0
+        while page < 200 {
             var q = fileQuery()
             q["parent_id"] = parent
             q["limit"] = "\(XunleiConstants.pageSize)"
@@ -889,39 +921,125 @@ public final class XunleiClient: PanProvider {
                 q["offset"] = "\(offset)"
             }
             let res = try await getJson(url: apiBase + XunleiConstants.filesPath, query: q)
-            guard let files = PanJson.asArray(PanJson.get(res, "files")) ?? PanJson.asArray(PanJson.get(res, "list")) else {
+            let files = PanJson.asArray(PanJson.get(res, "files")) ?? PanJson.asArray(PanJson.get(res, "list"))
+
+            // Web token expiry sometimes returns HTTP 200 + empty `files: []` on page 0.
+            // Attempt one silent renewal before accepting an empty root listing.
+            if page == 0, let files, files.isEmpty, !triedRenew,
+               !isAppToken(), !currentWebRefreshToken.isEmpty {
+                triedRenew = true
+                if await tryRenewToken() {
+                    continue
+                }
+                throw PanApiError("迅雷登录已过期，请重新登录。", code: "LOGIN_EXPIRED", httpStatus: 401)
+            }
+
+            guard let files else {
                 if page == 0 {
                     throw PanApiError("迅雷云盘列目录失败：\(PanJson.asString(PanJson.get(res, "error_description")) ?? "未返回文件列表")")
                 }
                 break
             }
-            for it in files { result.append(normalizeEntry(it)) }
+            for it in files { result.append(normalizeEntry(it, recordDirectUrl: false)) }
             let next = PanJson.asString(PanJson.get(res, "next_page_token")) ?? ""
             if !next.isEmpty {
                 pageToken = next
+                page += 1
                 continue
             }
             if files.count < XunleiConstants.pageSize { break }
             pageToken = ""
             offset += Int64(files.count)
+            page += 1
         }
         return result
     }
 
+    /// Moves files to trash (`PATCH /drive/v1/files/{id}/trash`) BEFORE `files:batchDelete` so storage quota is actually freed.
     public func deleteFiles(ids: [String]) async throws {
-        guard !ids.isEmpty else { return }
-        _ = try await postJson(path: XunleiConstants.batchDeletePath, body: ["ids": ids, "space": ""])
+        let validIds = ids.filter { !$0.isEmpty }
+        guard !validIds.isEmpty else { return }
+        try PanLoginGuard.requireLogin(kind: .xunlei, isLoggedIn: isLoggedIn, action: "删除网盘文件")
+        try await batchDelete(ids: validIds)
     }
 
     public func cleanupStored(ids: [String]) async {
+        let validIds = ids.filter { !$0.isEmpty }
+        guard !validIds.isEmpty else { return }
         do {
-            try await deleteFiles(ids: ids)
+            try await batchDelete(ids: validIds)
         } catch {
             lock.withLock { _lastError = "清理转存临时文件失败：\(error.localizedDescription)" }
         }
     }
 
+    /// Empties all transferred files inside the `/GeZi` transit folder and returns the count deleted.
+    public func purgeTempFolder() async -> Int {
+        guard isLoggedIn else { return 0 }
+        guard let tempId = await findRootFolder(name: XunleiConstants.tempFolderName), !tempId.isEmpty else {
+            return 0
+        }
+        do {
+            let listing = try await listOwnDir(parentId: tempId)
+            let ids = listing.filter { !$0.isDir && !$0.fid.isEmpty }.map(\.fid)
+            guard !ids.isEmpty else { return 0 }
+            try await batchDelete(ids: ids)
+            return ids.count
+        } catch {
+            lock.withLock { _lastError = "清空迅雷中转文件夹失败：\(error.localizedDescription)" }
+            return 0
+        }
+    }
+
+    public func cleanupTransferFolder() async throws -> Int {
+        guard isLoggedIn else { return 0 }
+        guard let tempId = await findRootFolder(name: XunleiConstants.tempFolderName), !tempId.isEmpty else {
+            return 0
+        }
+        let listing = try await listOwnDir(parentId: tempId)
+        let ids = listing.filter { !$0.fid.isEmpty }.map(\.fid)
+        guard !ids.isEmpty else { return 0 }
+        try await batchDelete(ids: ids)
+        return ids.count
+    }
+
+    /// Removes legacy root-level temporary folders prefixed with `GeZi临时转存_`.
+    public func purgeLegacyTempFolders() async -> Int {
+        guard isLoggedIn else { return 0 }
+        do {
+            let rootEntries = try await listOwnDir(parentId: "")
+            let legacyIds = rootEntries
+                .filter { $0.isDir && $0.name.hasPrefix(PanTempFolderConstants.legacyPrefix) && !$0.fid.isEmpty }
+                .map(\.fid)
+            guard !legacyIds.isEmpty else { return 0 }
+            try await batchDelete(ids: legacyIds)
+            return legacyIds.count
+        } catch {
+            return 0
+        }
+    }
+
     // MARK: - Helpers
+
+    private func batchDelete(ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        for id in ids where !id.isEmpty {
+            let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+            do {
+                _ = try await sendWithCaptcha(
+                    url: apiBase + "/drive/v1/files/\(escaped)/trash",
+                    query: nil,
+                    method: "PATCH",
+                    jsonBody: nil
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Already in recycle bin or deleted -> proceed to batchDelete
+            }
+        }
+        _ = try await postJson(path: XunleiConstants.batchDeletePath, body: ["ids": ids, "space": ""])
+    }
 
     private func ensureTempFolder() async throws -> String {
         if let existing = await findRootFolder(name: XunleiConstants.tempFolderName) { return existing }
@@ -986,14 +1104,24 @@ public final class XunleiClient: PanProvider {
         let escaped = fid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fid
         let url = apiBase + "/drive/v1/files/\(escaped)"
         let res = try await getJson(url: url, query: fileDetailQuery())
-        if let u = extractDownloadUrl(res), !u.isEmpty { return res }
+        if let u = Self.extractDownloadUrl(res), !u.isEmpty { return res }
         return try await getJson(url: url, query: fileQuery())
     }
 
-    private func extractDownloadUrl(_ res: Any?) -> String? {
-        if let direct = PanJson.asString(PanJson.get(res, "web_content_link")), !direct.isEmpty { return direct }
+    /// Detects Xunlei's "cannot restore own share file" error (`file_restore_own` or `error_code: 9`).
+    public static func isRestoreOwnError(_ error: Error) -> Bool {
+        let msg = (error as? PanApiError)?.message ?? error.localizedDescription
+        if msg.lowercased().contains("file_restore_own") { return true }
+        return msg.contains("\"error_code\":9") || msg.contains("\"error_code\": 9")
+    }
+
+    /// Priority: `links["application/octet-stream"].url` (original/VIP) > `web_content_link` > `medias[].link.url` > `download_url`.
+    public static func extractDownloadUrl(_ res: Any?) -> String? {
         if let octet = PanJson.asString(PanJson.getPath(res, "links", "application/octet-stream", "url")), !octet.isEmpty {
             return octet
+        }
+        if let direct = PanJson.asString(PanJson.get(res, "web_content_link")), !direct.isEmpty {
+            return direct
         }
         if let medias = PanJson.asArray(PanJson.get(res, "medias")) {
             for m in medias {
@@ -1001,6 +1129,18 @@ public final class XunleiClient: PanProvider {
             }
         }
         return PanJson.asString(PanJson.get(res, "download_url"))
+    }
+
+    /// Accepts strictly 32-char hexadecimal MD5 strings only (rejects Xunlei's 40-char GCID).
+    public static func normalizeMd5OrNull(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let s = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count == 32 else { return nil }
+        let valid = s.unicodeScalars.allSatisfy { sc in
+            let v = sc.value
+            return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x46) || (v >= 0x61 && v <= 0x66)
+        }
+        return valid ? s : nil
     }
 
     private func fileQuery() -> [String: String] {
@@ -1019,7 +1159,7 @@ public final class XunleiClient: PanProvider {
         return q
     }
 
-    // MARK: - HTTP + Captcha Retry
+    // MARK: - HTTP + One-shot 401 Auto-Renew + Strict App vs Web Captcha Routing
 
     private struct SendOutcome {
         let payload: Any?
@@ -1035,115 +1175,278 @@ public final class XunleiClient: PanProvider {
         try await sendWithCaptcha(url: apiBase + path, query: nil, method: "POST", jsonBody: PanJson.serializeData(body))
     }
 
-    private func sendWithCaptcha(url: String, query: [String: String]?, method: String, jsonBody: Data?) async throws -> Any? {
+    private func tryRenewToken() async -> Bool {
+        let (oldPan, appRt, webRt, appDev, webDev) = lock.withLock {
+            (_panToken, _refreshToken, _webRefreshToken, _appDeviceId, _deviceId)
+        }
+        guard !appRt.isEmpty || !webRt.isEmpty else { return false }
+
+        let resolvedAppDev: String
+        if XunleiProtocol.isIdentifier(appDev) {
+            resolvedAppDev = appDev
+        } else if XunleiProtocol.isIdentifier(webDev) {
+            resolvedAppDev = webDev
+        } else {
+            resolvedAppDev = XunleiProtocol.newIdentifier()
+        }
+
+        let req = XunleiRefreshRequest(
+            panToken: oldPan,
+            appRefreshToken: appRt,
+            webRefreshToken: webRt,
+            appDeviceId: resolvedAppDev,
+            webDeviceId: webDev,
+            authBase: authBase
+        )
+        let outcome = await XunleiTokenRenewer.shared.renew(req)
+        guard outcome.ok, !outcome.accessToken.isEmpty else {
+            return false
+        }
+
+        lock.withLock {
+            _lastRenewedOldPanToken = oldPan
+            _panToken = outcome.accessToken
+            if outcome.fromWeb {
+                if !outcome.refreshToken.isEmpty { _webRefreshToken = outcome.refreshToken }
+            } else {
+                if !outcome.refreshToken.isEmpty { _refreshToken = outcome.refreshToken }
+                if XunleiProtocol.isIdentifier(outcome.deviceId) { _appDeviceId = outcome.deviceId }
+            }
+            _clientId = ""
+            _userId = ""
+        }
+
+        onTokenRenewed?(oldPan, outcome.accessToken, outcome.refreshToken, outcome.fromWeb)
+        Self.tokenRenewed?(oldPan, outcome.accessToken, outcome.refreshToken, outcome.fromWeb)
+        return true
+    }
+
+    private func sendWithCaptcha(
+        url: String,
+        query: [String: String]?,
+        method: String,
+        jsonBody: Data?,
+        allowTokenRenew: Bool = true
+    ) async throws -> Any? {
         var q = query
-        func syncDevice() {
+        let isApp = isAppToken()
+
+        lock.withLock {
+            if isApp && XunleiProtocol.isIdentifier(_appDeviceId) {
+                _deviceId = _appDeviceId
+            } else if _deviceId.isEmpty {
+                if XunleiProtocol.isIdentifier(_appDeviceId) {
+                    _deviceId = _appDeviceId
+                } else {
+                    let generated = XunleiProtocol.newIdentifier()
+                    _deviceId = generated
+                    _appDeviceId = generated
+                }
+            }
+        }
+
+        func syncQueryIds() {
             let dev = currentDeviceId
+            let cid = resolveClientId()
             if !dev.isEmpty, q?[XunleiConstants.deviceIdParam] != nil {
                 q?[XunleiConstants.deviceIdParam] = dev
             }
-        }
-        syncDevice()
-
-        if currentDeviceId.isEmpty, let refresher = captchaRefresher {
-            let got0 = await refresher(resolveClientId())
-            lock.withLock {
-                if let d = got0.deviceId, !d.isEmpty { _deviceId = d }
-                if let c = got0.captcha, !c.isEmpty { _captchaToken = c }
+            if !cid.isEmpty, q?[XunleiConstants.clientIdParam] != nil {
+                q?[XunleiConstants.clientIdParam] = cid
             }
-            syncDevice()
         }
+        syncQueryIds()
 
         let firstUrl = NetworkProxyOptions.buildURL(base: url, query: q, omitEmpty: true)
-        let first = try await sendOnce(fullUrl: firstUrl, method: method, jsonBody: jsonBody)
+        let first: SendOutcome
+        do {
+            first = try await sendOnce(fullUrl: firstUrl, method: method, jsonBody: jsonBody)
+        } catch let err as PanApiError where err.httpStatus == 401 && allowTokenRenew {
+            let shouldTry: Bool = lock.withLock {
+                if _tokenRenewTried { return false }
+                _tokenRenewTried = true
+                return true
+            }
+            guard shouldTry, await tryRenewToken() else {
+                throw err
+            }
+            return try await sendWithCaptcha(
+                url: url,
+                query: q,
+                method: method,
+                jsonBody: jsonBody,
+                allowTokenRenew: false
+            )
+        }
+
         if !first.needsCaptcha { return first.payload }
 
+        if deferCaptcha {
+            lock.withLock { _captchaDeferred = true }
+            throw XunleiCaptchaDeferredError()
+        }
+
         let action = "\(method):\(urlPathOf(url))"
-        let isApp = (resolveClientId() == XunleiConstants.appClientId)
         var fresh: String? = nil
         var altDevice: String? = nil
+        var webError: String? = nil
 
+        // Strict App vs Web captcha routing: NEVER mix App captcha with Web token (causes client_id not match).
         if isApp {
             fresh = await initAppCaptcha(action: action)
-        }
-        if (fresh == nil || fresh!.isEmpty), let refresher = captchaRefresher {
+        } else if let refresher = captchaRefresher {
+            if !currentCaptchaToken.isEmpty {
+                Self.captchaInvalidated?()
+            }
             let got = await refresher(resolveClientId())
             if let cap = got.captcha, !cap.isEmpty {
                 fresh = cap
                 if let d = got.deviceId, !d.isEmpty {
                     lock.withLock { _deviceId = d }
-                    syncDevice()
+                    syncQueryIds()
                 }
                 altDevice = got.altDeviceId
+            } else {
+                webError = "网页验证码获取失败"
             }
-        }
-        if (fresh == nil || fresh!.isEmpty) && !isApp {
-            fresh = await initAppCaptcha(action: action)
+        } else {
+            webError = "未配置网页验证码刷新器"
         }
 
         guard let token = fresh, !token.isEmpty else {
-            let why = lock.withLock { _lastCaptchaError }
-            throw PanApiError("迅雷云盘要求验证码，但自动申请 captcha_token 失败\(why.isEmpty ? "" : "（\(why)）")")
+            let why = isApp ? lock.withLock { _lastCaptchaError } : (webError ?? "网页验证码获取失败")
+            throw PanApiError(
+                isApp
+                    ? "迅雷云盘要求验证码，但自动申请 captcha_token 失败\(why.isEmpty ? "" : "（\(why)）")"
+                    : "迅雷云盘要求验证码，但网页验证码获取失败（\(why)）"
+            )
         }
 
         lock.withLock { _captchaToken = token }
+        syncQueryIds()
         let secondUrl = NetworkProxyOptions.buildURL(base: url, query: q, omitEmpty: true)
-        let second = try await sendOnce(fullUrl: secondUrl, method: method, jsonBody: jsonBody)
+        var second = try await sendOnce(fullUrl: secondUrl, method: method, jsonBody: jsonBody)
         if !second.needsCaptcha { return second.payload }
 
         if let alt = altDevice, !alt.isEmpty, alt != currentDeviceId {
             lock.withLock { _deviceId = alt }
-            syncDevice()
+            syncQueryIds()
             let thirdUrl = NetworkProxyOptions.buildURL(base: url, query: q, omitEmpty: true)
             let third = try await sendOnce(fullUrl: thirdUrl, method: method, jsonBody: jsonBody)
             if !third.needsCaptcha { return third.payload }
+            second = third
         }
+
+        // One forced refresh retry for web captcha in case a cached token just expired.
+        if !isApp, let refresher = captchaRefresher {
+            Self.captchaInvalidated?()
+            let retryGot = await refresher(resolveClientId())
+            if let cap = retryGot.captcha, !cap.isEmpty {
+                lock.withLock {
+                    _captchaToken = cap
+                    if let d = retryGot.deviceId, !d.isEmpty { _deviceId = d }
+                }
+                syncQueryIds()
+                let retryUrl = NetworkProxyOptions.buildURL(base: url, query: q, omitEmpty: true)
+                let retryOutcome = try await sendOnce(fullUrl: retryUrl, method: method, jsonBody: jsonBody)
+                if !retryOutcome.needsCaptcha { return retryOutcome.payload }
+                if let alt2 = retryGot.altDeviceId, !alt2.isEmpty, alt2 != currentDeviceId {
+                    lock.withLock { _deviceId = alt2 }
+                    syncQueryIds()
+                    let retryAltUrl = NetworkProxyOptions.buildURL(base: url, query: q, omitEmpty: true)
+                    let retryAlt = try await sendOnce(fullUrl: retryAltUrl, method: method, jsonBody: jsonBody)
+                    if !retryAlt.needsCaptcha { return retryAlt.payload }
+                    second = retryAlt
+                } else {
+                    second = retryOutcome
+                }
+            }
+        }
+
         throw PanApiError("迅雷云盘验证码刷新后仍失败：\(PanJson.truncate(second.errorText, max: 200))")
     }
 
     private func sendOnce(fullUrl: String, method: String, jsonBody: Data?) async throws -> SendOutcome {
         guard let url = URL(string: fullUrl) else { throw PanApiError("无效 URL") }
-        var req = URLRequest(url: url, timeoutInterval: 60)
-        req.httpMethod = method
-        if let jsonBody {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = jsonBody
-        }
-        req.setValue(XunleiConstants.apiUa, forHTTPHeaderField: "User-Agent")
-        req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
-        req.setValue(XunleiConstants.referer, forHTTPHeaderField: "Referer")
-        req.setValue(XunleiConstants.origin, forHTTPHeaderField: "Origin")
-        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
-        req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
-        req.setValue("same-site", forHTTPHeaderField: "Sec-Fetch-Site")
-        req.setValue(XunleiConstants.clientVersion, forHTTPHeaderField: "X-Client-Version")
+        let maxAttempts = 3
 
-        let (dev, cap) = lock.withLock { (_deviceId, _captchaToken) }
-        if !dev.isEmpty { req.setValue(dev, forHTTPHeaderField: "X-Device-Id") }
-        if !panToken.isEmpty { req.setValue("Bearer \(panToken)", forHTTPHeaderField: XunleiConstants.authorizationHeader) }
-        if !cap.isEmpty { req.setValue(cap, forHTTPHeaderField: XunleiConstants.captchaTokenHeader) }
+        for attempt in 1...maxAttempts {
+            var req = URLRequest(url: url, timeoutInterval: 60)
+            req.httpMethod = method
+            if let jsonBody {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = jsonBody
+            }
+            req.setValue(XunleiConstants.apiUa, forHTTPHeaderField: "User-Agent")
+            req.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+            req.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+            req.setValue(XunleiConstants.referer, forHTTPHeaderField: "Referer")
+            req.setValue(XunleiConstants.origin, forHTTPHeaderField: "Origin")
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+            req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+            req.setValue("same-site", forHTTPHeaderField: "Sec-Fetch-Site")
+            req.setValue(XunleiConstants.clientVersion, forHTTPHeaderField: "X-Client-Version")
 
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw PanApiError("无效 HTTP 响应") }
-        let text = String(data: data, encoding: .utf8) ?? ""
-        let obj = PanJson.deserialize(text)
-        let err = PanJson.asString(PanJson.get(obj, "error")) ?? ""
-        if err == "captcha_required" || err == "captcha_invalid" {
-            return SendOutcome(payload: nil, needsCaptcha: true, errorText: text)
+            let (tok, dev, cap) = lock.withLock { (_panToken, _deviceId, _captchaToken) }
+            if !dev.isEmpty { req.setValue(dev, forHTTPHeaderField: "X-Device-Id") }
+            if !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: XunleiConstants.authorizationHeader) }
+            if !cap.isEmpty { req.setValue(cap, forHTTPHeaderField: XunleiConstants.captchaTokenHeader) }
+
+            let (data, resp): (Data, URLResponse)
+            do {
+                (data, resp) = try await session.data(for: req)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if attempt < maxAttempts {
+                    try await Task.sleep(nanoseconds: UInt64(500 * attempt) * 1_000_000)
+                    continue
+                }
+                throw PanApiError("迅雷云盘网络请求失败：\(error.localizedDescription)")
+            }
+
+            guard let http = resp as? HTTPURLResponse else { throw PanApiError("无效 HTTP 响应") }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            let obj = PanJson.deserialize(text)
+            let err = PanJson.asString(PanJson.get(obj, "error")) ?? ""
+            if err == "captcha_required" || err == "captcha_invalid" {
+                return SendOutcome(payload: nil, needsCaptcha: true, errorText: text)
+            }
+
+            let status = http.statusCode
+            if (status == 429 || status == 408 || status >= 500) && attempt < maxAttempts {
+                try await Task.sleep(nanoseconds: UInt64(1000 * (1 << (attempt - 1))) * 1_000_000)
+                continue
+            }
+
+            guard (200..<300).contains(status) else {
+                throw PanApiError(
+                    "迅雷云盘接口返回 HTTP \(status)：\(PanJson.truncate(text, max: 200))",
+                    code: err.isEmpty ? nil : err,
+                    httpStatus: status
+                )
+            }
+            guard let obj else {
+                throw PanApiError("迅雷云盘接口返回无法解析：\(PanJson.truncate(text, max: 200))")
+            }
+            return SendOutcome(payload: obj, needsCaptcha: false, errorText: "")
         }
-        guard (200..<300).contains(http.statusCode) else {
-            throw PanApiError("迅雷云盘接口返回 HTTP \(http.statusCode)：\(PanJson.truncate(text, max: 200))", httpStatus: http.statusCode)
-        }
-        guard let obj else {
-            throw PanApiError("迅雷云盘接口返回无法解析：\(PanJson.truncate(text, max: 200))")
-        }
-        return SendOutcome(payload: obj, needsCaptcha: false, errorText: "")
+        throw PanApiError("迅雷云盘请求失败")
     }
 
     private func initAppCaptcha(action: String) async -> String? {
-        let dev = currentDeviceId.isEmpty ? XunleiProtocol.newIdentifier() : currentDeviceId
+        let dev: String = lock.withLock {
+            if XunleiProtocol.isIdentifier(_deviceId) { return _deviceId }
+            if XunleiProtocol.isIdentifier(_appDeviceId) {
+                _deviceId = _appDeviceId
+                return _appDeviceId
+            }
+            let generated = XunleiProtocol.newIdentifier()
+            _deviceId = generated
+            _appDeviceId = generated
+            return generated
+        }
         let ts = XunleiProtocol.nowTimestamp()
         let body: [String: Any] = [
             "client_id": XunleiConstants.appClientId,
@@ -1188,21 +1491,15 @@ public final class XunleiClient: PanProvider {
         }
     }
 
+    public func isAppToken() -> Bool {
+        resolveClientId() == XunleiConstants.appClientId
+    }
+
     public func resolveClientId() -> String {
         lock.withLock {
             if !_clientId.isEmpty { return _clientId }
-            if let payload = Self.decodeJwtPayload(panToken) {
-                if let aud = PanJson.asString(PanJson.get(payload, "aud")), !aud.isEmpty {
-                    _clientId = aud
-                    return aud
-                }
-                if let arr = PanJson.asArray(PanJson.get(payload, "aud")), let first = arr.first,
-                   let aud = PanJson.asString(first), !aud.isEmpty {
-                    _clientId = aud
-                    return aud
-                }
-            }
-            _clientId = XunleiConstants.clientId
+            let aud = XunleiProtocol.readJwtAudience(_panToken)
+            _clientId = aud.isEmpty ? XunleiConstants.clientId : aud
             return _clientId
         }
     }
@@ -1210,7 +1507,7 @@ public final class XunleiClient: PanProvider {
     private func resolveUserId() -> String {
         lock.withLock {
             if !_userId.isEmpty { return _userId }
-            if let payload = Self.decodeJwtPayload(panToken) {
+            if let payload = XunleiProtocol.decodeJwtPayload(_panToken) {
                 _userId = PanJson.asString(PanJson.get(payload, "sub"))
                     ?? PanJson.asString(PanJson.get(payload, "user_id")) ?? ""
             }
@@ -1219,32 +1516,30 @@ public final class XunleiClient: PanProvider {
     }
 
     public static func decodeJwtPayload(_ token: String) -> Any? {
-        let parts = token.split(separator: ".")
-        guard parts.count >= 2 else { return nil }
-        var b64 = String(parts[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4
-        if rem == 2 { b64 += "==" }
-        else if rem == 3 { b64 += "=" }
-        guard let data = Data(base64Encoded: b64) else { return nil }
-        return PanJson.deserialize(data)
+        XunleiProtocol.decodeJwtPayload(token)
     }
 
     private func urlPathOf(_ url: String) -> String {
         URL(string: url)?.path ?? "/"
     }
 
-    private func normalizeEntry(_ it: Any) -> PanFileEntry {
+    private func normalizeEntry(_ it: Any, recordDirectUrl: Bool = false) -> PanFileEntry {
         let kind = (PanJson.asString(PanJson.get(it, "kind")) ?? "").lowercased()
         let fid = PanJson.asString(PanJson.get(it, "id")) ?? PanJson.asString(PanJson.get(it, "file_id")) ?? ""
+        if recordDirectUrl, !fid.isEmpty {
+            let direct = PanJson.asString(PanJson.getPath(it, "link", "url"))
+                ?? PanJson.asString(PanJson.get(it, "web_content_link"))
+            if let direct, !direct.isEmpty {
+                lock.withLock { shareDirectUrls[fid] = direct }
+            }
+        }
         return PanFileEntry(
             fid: fid,
             name: PanJson.asString(PanJson.get(it, "name")) ?? "",
             size: PanJson.asInt64(PanJson.get(it, "size")),
             isDir: kind == "drive#folder" || kind == "folder",
             token: fid,
-            md5: PanJson.asString(PanJson.get(it, "hash"))
+            md5: Self.normalizeMd5OrNull(PanJson.asString(PanJson.get(it, "hash")))
         )
     }
 }

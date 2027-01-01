@@ -80,6 +80,23 @@ public enum NetworkProxyOptions {
         }
         return out
     }
+
+    /// PikPak endpoints require proxy routing (always routed through system proxy when available).
+    public static func isPikPakHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        return host == "mypikpak.com" || host.hasSuffix(".mypikpak.com")
+            || host == "pikpak.com" || host.hasSuffix(".pikpak.com")
+    }
+}
+
+/// Shared constants for temporary transfer folder naming & legacy cleanup.
+public enum PanTempFolderConstants {
+    public static let legacyPrefix = "GeZi临时转存_"
+}
+
+/// Optional protocol for cleaning legacy root-level temporary transfer folders (`GeZi临时转存_*`).
+public protocol PanLegacyTempCleaner: AnyObject {
+    func purgeLegacyTempFolders() async -> Int
 }
 
 /// Unified cloud drive provider protocol (mirrors upstream `IPanProvider`).
@@ -89,8 +106,10 @@ public protocol PanProvider: AnyObject {
     var capabilities: PanCapabilities { get }
     var isLoggedIn: Bool { get }
     var accountName: String { get }
+    var accountId: String { get }
     var avatarUrl: String { get }
     var lastError: String { get }
+    var loginState: PanLoginState { get }
 
     func validate() async -> (ok: Bool, nick: String)
     func getSpace() async -> PanSpaceInfo
@@ -101,6 +120,13 @@ public protocol PanProvider: AnyObject {
     func listOwnDir(parentId: String) async throws -> [PanFileEntry]
     func cleanupStored(ids: [String]) async
     func deleteFiles(ids: [String]) async throws
+    func cleanupTransferFolder() async throws -> Int
+}
+
+public extension PanProvider {
+    var accountId: String { "" }
+    var loginState: PanLoginState { isLoggedIn ? .valid : .unknown }
+    func cleanupTransferFolder() async throws -> Int { 0 }
 }
 
 /// Helper to read all `Set-Cookie` headers from an `HTTPURLResponse` without domain filtering.

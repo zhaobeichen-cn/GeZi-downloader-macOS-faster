@@ -83,7 +83,7 @@ def read_version(repo_root: str) -> str:
     plist_path = os.path.join(repo_root, "Resources", "Info.plist")
     with open(plist_path, "rb") as f:
         data = plistlib.load(f)
-    return str(data.get("CFBundleShortVersionString", "2.4.4"))
+    return str(data.get("CFBundleShortVersionString", "2.5.1"))
 
 
 def detect_arch(explicit_arch: str | None) -> str:
@@ -106,7 +106,7 @@ def generate_icns(logo_png: str, dest_icns: str) -> bool:
         log("WARN  缺少 sips/iconutil，跳过 AppIcon.icns 生成")
         return False
 
-    with tempfile.TemporaryDirectory(prefix="gezi-icon-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="gezi-icon-", dir="/tmp") as tmp:
         iconset = os.path.join(tmp, "AppIcon.iconset")
         os.makedirs(iconset, exist_ok=True)
         sizes = [
@@ -121,15 +121,19 @@ def generate_icns(logo_png: str, dest_icns: str) -> bool:
             (512, "icon_512x512.png"),
             (1024, "icon_512x512@2x.png"),
         ]
-        for px, fname in sizes:
-            out_png = os.path.join(iconset, fname)
-            subprocess.run(
-                [sips, "-z", str(px), str(px), logo_png, "--out", out_png],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        subprocess.run([iconutil, "-c", "icns", iconset, "-o", dest_icns], check=True)
+        try:
+            for px, fname in sizes:
+                out_png = os.path.join(iconset, fname)
+                subprocess.run(
+                    [sips, "-z", str(px), str(px), logo_png, "--out", out_png],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            subprocess.run([iconutil, "-c", "icns", iconset, "-o", dest_icns], check=True)
+        except subprocess.CalledProcessError as exc:
+            log(f"WARN  AppIcon.icns 生成跳过（{exc}），将使用内置 PNG 图标")
+            return False
     return os.path.isfile(dest_icns)
 
 
@@ -170,9 +174,9 @@ def build_sbom(version: str, arch: str, binary_sha256: str) -> dict:
             "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "component": {
                 "type": "application",
-                "name": "GeZi-downloader-macOS",
+                "name": "GeZi-downloader-macOS-faster",
                 "version": version,
-                "description": "Native macOS multi-cloud downloader (Quark / UC / Aliyun / Xunlei), ported from huaotem-bot/GeZi-downloader.",
+                "description": "Native macOS multi-cloud downloader (Quark / UC / Aliyun / Xunlei) with v2.5.1 adaptive H2/H1 engine, based on sumomoshinqi/GeZi-downloader-macOS and huaotem-bot/GeZi-downloader.",
                 "licenses": [
                     {
                         "license": {
@@ -183,7 +187,7 @@ def build_sbom(version: str, arch: str, binary_sha256: str) -> dict:
                 "externalReferences": [
                     {
                         "type": "vcs",
-                        "url": "https://github.com/sumomoshinqi/GeZi-downloader-macOS"
+                        "url": "https://github.com/zhaobeichen-cn/GeZi-downloader-macOS-faster"
                     },
                     {
                         "type": "distribution",
@@ -239,11 +243,11 @@ def main() -> int:
     os.makedirs(out_dir, exist_ok=True)
 
     if args.build:
-        run_cmd(["swift", "build", "-c", "release"], cwd=repo_root)
+        run_cmd(["swift", "build", "--disable-sandbox", "-c", "release"], cwd=repo_root)
 
     # Locate release binary
     bin_dir = subprocess.check_output(
-        ["swift", "build", "-c", "release", "--show-bin-path"],
+        ["swift", "build", "--disable-sandbox", "-c", "release", "--show-bin-path"],
         cwd=repo_root,
         text=True,
     ).strip()

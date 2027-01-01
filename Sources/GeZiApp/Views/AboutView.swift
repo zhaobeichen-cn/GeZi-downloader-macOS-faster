@@ -114,6 +114,13 @@ public struct AboutView: View {
                         }
                     }
                     .buttonStyle(GeZiSecondaryButtonStyle())
+
+                    if !appState.updateCheckInlineStatus.isEmpty {
+                        Text(appState.updateCheckInlineStatus)
+                            .font(.system(size: 11))
+                            .foregroundColor(p.textSecondary)
+                            .lineLimit(1)
+                    }
                 }
             }
         }
@@ -124,7 +131,7 @@ public struct AboutView: View {
     private func metricsStrip(p: GeZiPalette) -> some View {
         HStack(spacing: 12) {
             metricTile(value: "4 家网盘", label: "夸克 / UC / 阿里 / 迅雷", p: p)
-            metricTile(value: "3000 路", label: "独立 HTTP/1.1 并发上限", p: p)
+            metricTile(value: "2048 路", label: "H2 / H1 自适应并发上限", p: p)
             metricTile(value: "0 外部包", label: "100% Apple 原生框架", p: p)
             metricTile(value: "AGPL-3.0", label: "自由开源 · 源码同步", p: p)
         }
@@ -153,10 +160,10 @@ public struct AboutView: View {
                     Text("macOS 原生引擎特性")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(p.textPrimary)
-                    featureBullet("Network.framework 强制 HTTP/1.1 ALPN，避免 HTTP/2 多路复用限速", p: p)
-                    featureBullet("共享文件 pwrite + 有界合并写缓冲（SSD 256MB / HDD 512MB）", p: p)
-                    featureBullet("原子 .geziresume 断点续传与同龄中位数慢速看门狗", p: p)
-                    featureBullet("MP4 尾部 moov 优先预取，支持 IINA / VLC 边下边播", p: p)
+                    featureBullet("按 host 识别 H2 / H1 协议自适应，结合多连接池与 AIMD 限速自调", p: p)
+                    featureBullet("共享文件 pwrite + 可配置合并写缓存 + 1 秒诚实刷盘加密续传", p: p)
+                    featureBullet("卡 99% 收尾保护、0 B/s 自动换链、3 分钟 × 2 轮断连自动重试", p: p)
+                    featureBullet("MP4 尾部 moov 优先预取与缓冲救援，支持 IINA / VLC 边下边播", p: p)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -206,7 +213,10 @@ public struct AboutView: View {
                     Text("Copyright (C) 2026 Yi Yuan — 原版 GeZi-downloader (Windows)")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(p.textPrimary)
-                    Text("Copyright (C) 2026 sumomoshinqi — GeZi-downloader-macOS 原生移植与修改")
+                    Text("Copyright (C) 2026 sumomoshinqi — GeZi-downloader-macOS v2.4.4 原生移植")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(p.textPrimary)
+                    Text("Copyright (C) 2026 zhaobeichen-cn — GeZi-downloader-macOS-faster (v2.5.1 引擎与体验升级)")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(p.textPrimary)
                     Text("本程序为自由软件：您可以在 GNU Affero General Public License v3.0 或更高版本（AGPL-3.0-or-later）条款下重新分发和/或修改本程序。本程序按「原样」提供，不附带任何明示或默示担保（NO WARRANTY）。")

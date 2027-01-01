@@ -27,16 +27,19 @@ public enum PanUrlParser {
     private static let aliyunHost = try! NSRegularExpression(pattern: #"^(?:(?:www|pan|m)\.)?(?:aliyundrive\.com|alipan\.com)$"#, options: .caseInsensitive)
     private static let xunleiHost = try! NSRegularExpression(pattern: #"^(?:(?:pan|m|www)\.)?xunlei\.com$"#, options: .caseInsensitive)
 
+    private static let baiduHost = try! NSRegularExpression(pattern: #"^(?:[\w-]+\.)*baidu\.com$"#, options: .caseInsensitive)
+
     private static let shareIdRegex = try! NSRegularExpression(pattern: #"/s/([A-Za-z0-9_-]{4,64})"#, options: [])
     private static let startFidRegex = try! NSRegularExpression(pattern: #"/s/[A-Za-z0-9_-]{4,64}/(?:folder/)?([A-Za-z0-9_-]{4,64})"#, options: [])
-    private static let passcodeQueryRegex = try! NSRegularExpression(pattern: #"[?&](?:pwd|password|passcode|code)=([A-Za-z0-9]{1,16})"#, options: .caseInsensitive)
+    private static let hashStartFidRegex = try! NSRegularExpression(pattern: #"#/list/share/([A-Za-z0-9]{16,64})(?:[/?#]|$)"#, options: [])
+    private static let passcodeQueryRegex = try! NSRegularExpression(pattern: #"[?&](?:pwd|pass_code|passcode|password|accessCode|code|p)=([A-Za-z0-9]{1,16})"#, options: .caseInsensitive)
     private static let passcodeCnRegex = try! NSRegularExpression(
         pattern: #"(?<![/A-Za-z0-9])(?:提取码|提取碼|密码|密碼|访问码|訪問碼|分享码|口令)\s*[=:：]?\s*([A-Za-z0-9]{1,16})"#,
         options: []
     )
     private static let httpUrlRegex = try! NSRegularExpression(pattern: #"https?://[^\s"'<>，。；、）】]+"#, options: .caseInsensitive)
     private static let bareUrlRegex = try! NSRegularExpression(
-        pattern: #"(?:[\w-]+\.)*(?:quark\.cn|uc\.cn|aliyundrive\.com|alipan\.com|xunlei\.com)/[^\s"'<>，。；、）】]+"#,
+        pattern: #"(?:[\w-]+\.)*(?:quark\.cn|uc\.cn|aliyundrive\.com|alipan\.com|xunlei\.com|baidu\.com)/[^\s"'<>，。；、）】]+"#,
         options: .caseInsensitive
     )
 
@@ -55,11 +58,16 @@ public enum PanUrlParser {
             return nil
         }
 
-        let startFid = firstCapture(regex: startFidRegex, in: absStr) ?? "0"
+        let startFid = firstCapture(regex: startFidRegex, in: absStr)
+            ?? firstCapture(regex: hashStartFidRegex, in: absStr)
+            ?? "0"
         var passcode = ""
         if let query = url.query, !query.isEmpty,
            let qPwd = firstCapture(regex: passcodeQueryRegex, in: "?" + query) {
             passcode = qPwd
+        } else if let frag = url.fragment, !frag.isEmpty,
+                  let fPwd = firstCapture(regex: passcodeQueryRegex, in: frag) {
+            passcode = fPwd
         } else if let cnPwd = firstCapture(regex: passcodeCnRegex, in: trimmed) {
             passcode = cnPwd
         }
@@ -71,6 +79,35 @@ public enum PanUrlParser {
             startFid: startFid,
             rawUrl: text
         )
+    }
+
+    /// Resolves the effective passcode with UI input priority; when UI input is empty, backfills from the parsed URL.
+    public static func resolvePasscode(
+        explicitInput: String,
+        parsed: PanShareRef
+    ) -> (effective: String, backfilled: String) {
+        let input = explicitInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !input.isEmpty {
+            return (input, input)
+        }
+        let fromUrl = parsed.passcode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fromUrl.isEmpty {
+            return (fromUrl, fromUrl)
+        }
+        return ("", "")
+    }
+
+    /// Detects unsupported Baidu Netdisk links (`*.baidu.com`) so UI can show an explicit notice.
+    public static func isUnsupportedBaiduLink(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let urlStr = extractFirstUrl(trimmed),
+              let url = URL(string: urlStr),
+              let host = url.host,
+              !host.isEmpty else {
+            return false
+        }
+        return matches(baiduHost, host)
     }
 
     public static func detectKind(host: String) -> PanKind? {
@@ -172,9 +209,13 @@ public enum ShareCommandResolver {
     )
 
     private static let quarkKoulingShape = try! NSRegularExpression(
-        pattern: #"^/~([A-Za-z0-9]{4,32})~:?/?$"#,
+        pattern: #"^/?~([A-Za-z0-9_-]{4,128})~:?/?$"#,
         options: []
     )
+
+    private static let starSeaUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private static let xunleiShareIdRegex = try! NSRegularExpression(
         pattern: #"https?://pan\.xunlei\.com/s/([A-Za-z0-9_-]+)"#,
@@ -315,6 +356,7 @@ public enum ShareCommandResolver {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(starSeaApiKey, forHTTPHeaderField: "X-API-Key")
+        req.setValue(starSeaUa, forHTTPHeaderField: "User-Agent")
         req.httpBody = PanJson.serializeData([
             "clipboard": text,
             "platform": "auto",

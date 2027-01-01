@@ -22,7 +22,7 @@ import GeZiCore
 /// Handles cookie jar merging, single-flight `__puus` renewal, 401/412 backoff retry,
 /// share listing/probing, transfer-free and transfer-based downloads, own drive browsing,
 /// storage quota, and file deletion.
-public final class QuarkClient: PanProvider {
+public final class QuarkClient: PanProvider, PanLegacyTempCleaner {
     public let kind: PanKind
     private let apiBase: String
     private let pr: String
@@ -36,12 +36,22 @@ public final class QuarkClient: PanProvider {
     private var _accountSig: String = ""
     private var _avatarUrl: String = ""
     private var _lastError: String = ""
+    private var _loginState: PanLoginState = .unknown
     private var lastPuusRefreshAt: Date = .distantPast
     private var refreshingPuus: Task<Bool, Never>?
 
     public var onCookieChanged: ((String) -> Void)?
 
+    private static let sinkLock = NSLock()
+    private static var _cookieRotatedSink: (@Sendable (PanKind, String, String) -> Void)?
+    /// Process-wide callback invoked `(kind, oldCookie, newCookie)` whenever Set-Cookie merging or `__puus` renewal mutates cookies.
+    public static var cookieRotatedSink: (@Sendable (PanKind, String, String) -> Void)? {
+        get { sinkLock.withLock { _cookieRotatedSink } }
+        set { sinkLock.withLock { _cookieRotatedSink = newValue } }
+    }
+
     public static let fastPathScore = 130
+    private static let puusRefreshIntervalSeconds: TimeInterval = 90 * 60
 
     public init(cookie: String = "", kind: PanKind = .quark, apiBase: String? = nil, accountUrl: String? = nil) {
         self.kind = (kind == .uc) ? .uc : .quark
@@ -99,6 +109,26 @@ public final class QuarkClient: PanProvider {
         return _accountSig
     }
 
+    public var accountId: String {
+        accountSig
+    }
+
+    public var loginState: PanLoginState {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _loginState
+    }
+
+    public func setAccountSig(_ sig: String) {
+        guard !sig.isEmpty else { return }
+        stateLock.withLock { _accountSig = sig }
+    }
+
+    public func setAvatarUrl(_ url: String) {
+        guard !url.isEmpty else { return }
+        stateLock.withLock { _avatarUrl = url }
+    }
+
     public var avatarUrl: String {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -131,24 +161,99 @@ public final class QuarkClient: PanProvider {
     // MARK: - Validation & Account
 
     public func validate() async -> (ok: Bool, nick: String) {
+        setLoginState(.unknown)
+
+        if kind == .uc {
+            guard UcDriveClient.looksLikeCompleteUcCookie(cookieString) else {
+                let err = "Cookie 不完整：需要同时包含非空的 __pus 与 __puus。"
+                setLastError(err)
+                setLoginState(.expired)
+                return (false, "")
+            }
+            let ucNick = (await tryAccountInfo()) ?? ""
+            let finalNick = ucNick.isEmpty ? "UC网盘用户" : ucNick
+            stateLock.withLock {
+                _accountName = finalNick
+                _lastError = ""
+                _loginState = .valid
+            }
+            return (true, finalNick)
+        }
+
         if let nick = await tryAccountInfo() {
-            setLastError("")
+            stateLock.withLock {
+                _lastError = ""
+                _loginState = .valid
+            }
             return (true, nick)
         }
         if await refreshPuus() {
             if let nick = await tryAccountInfo() {
-                setLastError("")
+                stateLock.withLock {
+                    _lastError = ""
+                    _loginState = .valid
+                }
                 return (true, nick)
             }
         }
         do {
-            _ = try await listOwnDir(parentId: "0")
-            setLastError("")
-            return (true, accountName.isEmpty ? "已登录用户" : accountName)
+            _ = try await listOwnDirFirstPage(parentId: "0")
+            let nick = accountName.isEmpty ? "已登录用户" : accountName
+            stateLock.withLock {
+                _lastError = ""
+                _loginState = .valid
+            }
+            return (true, nick)
         } catch {
-            setLastError(error.localizedDescription)
+            let verdict = PanLoginClassifier.classify(error: error)
+            stateLock.withLock {
+                _lastError = error.localizedDescription
+                _loginState = verdict.state
+            }
             return (false, "")
         }
+    }
+
+    /// Lightweight keep-alive heartbeat that refreshes `__puus` periodically and updates `loginState`
+    /// without misclassifying transient 412/429/5xx/network errors as expired.
+    public func keepAlive() async -> Bool {
+        do {
+            _ = try await listOwnDirFirstPage(parentId: "0")
+            let shouldRefresh = stateLock.withLock {
+                Date().timeIntervalSince(lastPuusRefreshAt) > Self.puusRefreshIntervalSeconds
+            }
+            if shouldRefresh {
+                _ = await refreshPuus()
+            }
+            stateLock.withLock {
+                _loginState = .valid
+                _lastError = ""
+            }
+            return true
+        } catch {
+            let verdict = PanLoginClassifier.classify(error: error)
+            stateLock.withLock {
+                _loginState = verdict.state
+                _lastError = error.localizedDescription
+            }
+            return false
+        }
+    }
+
+    private func listOwnDirFirstPage(parentId: String) async throws -> [PanFileEntry] {
+        let pdir = parentId.isEmpty ? "0" : parentId
+        let query: [String: String] = [
+            "pr": pr, "fr": "pc", "uc_param_str": "",
+            "pdir_fid": pdir, "_page": "1", "_size": "1",
+            "_fetch_total": "1", "_fetch_sub_dirs": "0",
+            "_sort": "file_type:asc,updated_at:desc",
+            "_fetch_full_path": "0", "fetch_all_file": "1",
+            "fetch_risk_file_name": "1",
+        ]
+        let res = try await request(method: "GET", url: apiBase + "/1/clouddrive/file/sort", query: query)
+        _ = try check(res, what: "读取网盘列表")
+        let list = PanJson.asArray(PanJson.getPath(res, "data", "list")) ?? []
+        return list.map { normalizeEntry($0, share: false) }
     }
 
     private func tryAccountInfo() async -> String? {
@@ -256,25 +361,20 @@ public final class QuarkClient: PanProvider {
 
     public func probeShare(shareRef: PanShareRef) async -> ShareProbeResult {
         guard !shareRef.shareId.isEmpty else {
-            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空")
+            return ShareProbeResult(status: .unknown, reason: "分享 ID 为空", reasonKind: .temporarilyUnavailable)
         }
         do {
             let stoken = try await getStoken(pwdId: shareRef.shareId, passcode: shareRef.passcode)
             if stoken.isEmpty {
-                return ShareProbeResult(status: .invalid, reason: "链接已失效，或提取码不对")
+                return ShareProbeResult(
+                    status: .unknown,
+                    reason: "\(displayName)暂时判断不了（换不到分享凭证），过会儿再试",
+                    reasonKind: .temporarilyUnavailable
+                )
             }
-            return ShareProbeResult(status: .alive)
-        } catch let err as PanApiError {
-            let msg = err.message
-            if msg.contains("提取码") || msg.contains("密码") || msg.lowercased().contains("passcode") {
-                return ShareProbeResult(status: .invalid, reason: "提取码不对")
-            }
-            if msg.contains("失效") || msg.contains("不存在") || msg.lowercased().contains("invalid") || err.code != nil {
-                return ShareProbeResult(status: .invalid, reason: "链接已失效")
-            }
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeResult(status: .alive, reason: "", reasonKind: .none)
         } catch {
-            return ShareProbeResult(status: .unknown, reason: "网络没通，暂时判断不了")
+            return ShareProbeClassifier.from(error: error)
         }
     }
 
@@ -359,7 +459,7 @@ public final class QuarkClient: PanProvider {
                     if best == nil || totalScore(parsed) > totalScore(best!) {
                         best = parsed
                     }
-                    if idx == 0 && avgScore(parsed) >= Double(Self.fastPathScore) {
+                    if idx == 0 && avgScore(parsed) >= Double(Self.fastPathScore) && freshEnough(parsed) {
                         return parsed
                     }
                 }
@@ -427,7 +527,7 @@ public final class QuarkClient: PanProvider {
                     if best == nil || totalScore(parsed) > totalScore(best!) {
                         best = parsed
                     }
-                    if idx == 0 && avgScore(parsed) >= Double(Self.fastPathScore) {
+                    if idx == 0 && avgScore(parsed) >= Double(Self.fastPathScore) && freshEnough(parsed) {
                         return parsed
                     }
                 }
@@ -560,6 +660,37 @@ public final class QuarkClient: PanProvider {
         }
     }
 
+    /// Cleans all files/folders inside the `/GeZi` transit folder and purges them from recycle bin.
+    public func cleanupTransferFolder() async throws -> Int {
+        guard isLoggedIn else { return 0 }
+        guard let folderFid = try await pathFid("/" + QuarkConstants.defaultFolder), !folderFid.isEmpty else {
+            return 0
+        }
+        let entries = try await listOwnDir(parentId: folderFid)
+        let fids = entries.map(\.fid).filter { !$0.isEmpty }
+        guard !fids.isEmpty else { return 0 }
+        try await deleteFiles(ids: fids)
+        try? await purgeRecycle(fids: fids)
+        return fids.count
+    }
+
+    /// Removes legacy root-level temporary folders prefixed with `GeZi临时转存_`.
+    public func purgeLegacyTempFolders() async -> Int {
+        guard isLoggedIn else { return 0 }
+        do {
+            let rootEntries = try await listOwnDir(parentId: "0")
+            let legacyFids = rootEntries
+                .filter { $0.isDir && $0.name.hasPrefix(PanTempFolderConstants.legacyPrefix) && !$0.fid.isEmpty }
+                .map(\.fid)
+            guard !legacyFids.isEmpty else { return 0 }
+            try await deleteFiles(ids: legacyFids)
+            try? await purgeRecycle(fids: legacyFids)
+            return legacyFids.count
+        } catch {
+            return 0
+        }
+    }
+
     public func purgeRecycle(fids: [String]) async throws {
         let fidSet = Set(fids)
         var records: [String] = []
@@ -652,7 +783,10 @@ public final class QuarkClient: PanProvider {
             }
             guard let freshPuus, !freshPuus.isEmpty else { return false }
             setCookie(name: QuarkConstants.loginCookieKey, value: freshPuus)
-            onCookieChanged?(cookieString)
+            let updated = cookieString
+            if updated != current {
+                notifyCookieChanged(oldCookie: current, newCookie: updated)
+            }
             return true
         } catch {
             return false
@@ -736,16 +870,20 @@ public final class QuarkClient: PanProvider {
                     try await Task.sleep(nanoseconds: UInt64(500 * attempt) * 1_000_000)
                     continue
                 }
-                throw PanApiError("网络请求失败: \(error.localizedDescription)")
+                throw PanApiError("网络请求失败 (\(Self.safeUrlPath(fullStr))): \(error.localizedDescription)")
             }
 
             guard let http = resp as? HTTPURLResponse else {
-                throw PanApiError("无效 HTTP 响应")
+                throw PanApiError("无效 HTTP 响应 (\(Self.safeUrlPath(fullStr)))")
             }
 
             // Merge non-empty Set-Cookies only (UC sends empty cookies on auth errors!)
-            for (k, v) in ResponseCookieExtractor.extract(from: http, url: fullUrl) where !k.isEmpty && !v.isEmpty {
-                setCookie(name: k, value: v)
+            let extracted = ResponseCookieExtractor.extract(from: http, url: fullUrl)
+            if !extracted.isEmpty {
+                let (oldCk, newCk, changed) = mergeSetCookies(extracted)
+                if changed {
+                    notifyCookieChanged(oldCookie: oldCk, newCookie: newCk)
+                }
             }
 
             let status = http.statusCode
@@ -793,19 +931,81 @@ public final class QuarkClient: PanProvider {
             return dict
         }
         let msg = PanJson.asString(dict["message"]) ?? PanJson.asString(dict["msg"]) ?? PanJson.truncate(PanJson.serialize(dict), max: 200)
+        if code == 41008
+            || msg.contains("提取码")
+            || ShareProbeClassifier.looksPasscodeWrong(msg)
+            || ShareProbeClassifier.looksPasscodeRequired(msg) {
+            let isWrong = ShareProbeClassifier.looksPasscodeWrong(msg)
+            let errMsg = msg.isEmpty ? (isWrong ? "提取码错误" : "该分享需要提取码") : msg
+            throw PasscodeRequiredError(errMsg, isWrongPasscode: isWrong)
+        }
         if msg.contains("user NOT real name") {
             throw PanApiError("账号未实名无法分享，请前往官方进行实名", code: "\(code)")
         }
-        if isCapacityMessage(msg) || code == 23017 || code == 23018 || code == 32003 {
+        if Self.isCapacityMessage(msg) || code == 23017 || code == 23018 || code == 32003 {
             throw PanApiError("网盘容量不足，无法完成转存（请清理网盘空间或减少选择文件）", code: "\(code)")
         }
         throw PanApiError("[\(what)] \(msg)", code: "\(code)")
     }
 
-    private func isCapacityMessage(_ msg: String) -> Bool {
+    /// Detects storage-capacity / quota-exceeded messages across Quark/UC endpoints.
+    public static func isCapacityMessage(_ msg: String) -> Bool {
+        guard !msg.isEmpty else { return false }
         let m = msg.lowercased()
-        return msg.contains("容量") || m.contains("capacity") || m.contains("storage is full")
-            || m.contains("not enough space") || m.contains("space limit")
+        return msg.contains("容量") || msg.contains("空间不足") || msg.contains("空间已满")
+            || msg.contains("超出容量") || msg.contains("超出空间")
+            || m.contains("exceeded") || m.contains("capacity") || m.contains("storage full")
+            || m.contains("storage is full") || m.contains("not enough space")
+            || m.contains("space limit") || m.contains("no space")
+            || m.contains("insufficient storage") || m.contains("insufficient space")
+            || m.contains("insufficient quota") || m.contains("insufficient capacity")
+            || m.contains("quota") || m.contains("disk full")
+    }
+
+    /// Strips query strings and fragments from a URL before including it in errors/logs so `stoken`/`pwd_id` never leak.
+    public static func safeUrlPath(_ url: String) -> String {
+        guard !url.isEmpty else { return "" }
+        var end = url.endIndex
+        if let q = url.firstIndex(of: "?") {
+            end = min(end, q)
+        }
+        if let h = url.firstIndex(of: "#") {
+            end = min(end, h)
+        }
+        return String(url[..<end])
+    }
+
+    private func isCapacityMessage(_ msg: String) -> Bool {
+        Self.isCapacityMessage(msg)
+    }
+
+    private func mergeSetCookies(_ pairs: [(String, String)]) -> (old: String, new: String, changed: Bool) {
+        stateLock.withLock {
+            let oldStr = CookieText.join(cookies)
+            var mutated = false
+            for (k, v) in pairs where !k.isEmpty && !v.isEmpty {
+                if cookies[k] != v {
+                    cookies[k] = v
+                    mutated = true
+                }
+            }
+            if !mutated {
+                return (oldStr, oldStr, false)
+            }
+            let newStr = CookieText.join(cookies)
+            return (oldStr, newStr, oldStr != newStr)
+        }
+    }
+
+    private func notifyCookieChanged(oldCookie: String, newCookie: String) {
+        onCookieChanged?(newCookie)
+        if let sink = Self.cookieRotatedSink {
+            sink(kind, oldCookie, newCookie)
+        }
+    }
+
+    private func setLoginState(_ state: PanLoginState) {
+        stateLock.withLock { _loginState = state }
     }
 
     private func setLastError(_ msg: String) {
@@ -852,15 +1052,28 @@ public final class QuarkClient: PanProvider {
     }
 
     private func normalizeDownload(_ it: Any) -> DownloadLink {
-        DownloadLink(
+        let url = PanJson.asString(PanJson.get(it, "download_url")) ?? ""
+        return DownloadLink(
             fid: PanJson.asString(PanJson.get(it, "fid")) ?? "",
-            downloadUrl: PanJson.asString(PanJson.get(it, "download_url")) ?? "",
+            downloadUrl: url,
             name: PanJson.asString(PanJson.get(it, "file_name")) ?? "",
             size: PanJson.asInt64(PanJson.get(it, "size")),
             md5: PanJson.asString(PanJson.get(it, "md5")) ?? PanJson.asString(PanJson.get(it, "file_md5")),
             sha1: PanJson.asString(PanJson.get(it, "sha1")) ?? PanJson.asString(PanJson.get(it, "file_sha1")),
-            sha256: PanJson.asString(PanJson.get(it, "sha256")) ?? PanJson.asString(PanJson.get(it, "file_sha256"))
+            sha256: PanJson.asString(PanJson.get(it, "sha256")) ?? PanJson.asString(PanJson.get(it, "file_sha256")),
+            urlExpiresUnix: LinkQuality.expiresUnix(url)
         )
+    }
+
+    private func freshEnough(_ links: [DownloadLink], nowUnix: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
+        guard !links.isEmpty else { return false }
+        for link in links {
+            let exp = link.urlExpiresUnix > 0 ? link.urlExpiresUnix : LinkQuality.expiresUnix(link.downloadUrl)
+            if exp > 0 && (exp - nowUnix) < LinkQuality.shortLifetimeSeconds {
+                return false
+            }
+        }
+        return true
     }
 
     private func isUsable(_ links: [DownloadLink]) -> Bool {

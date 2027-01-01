@@ -58,7 +58,24 @@ public enum PanKind: Int, Codable, CaseIterable, Identifiable, Sendable, Hashabl
         case .quark: return 512
         case .uc: return 256
         case .aliyun: return 64
-        case .xunlei: return 16
+        case .xunlei: return 8
+        }
+    }
+
+    public var threadPresets: [Int] {
+        switch self {
+        case .xunlei:
+            return [6, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+        default:
+            return [16, 32, 64, 128, 256, 512, 1024, 2048]
+        }
+    }
+
+    /// Token-based cloud drives support explicit OAuth renewal (`续期`), whereas cookie-based drives re-login directly.
+    public var isTokenBased: Bool {
+        switch self {
+        case .aliyun, .xunlei: return true
+        case .quark, .uc: return false
         }
     }
 
@@ -199,6 +216,23 @@ public struct PanSpaceInfo: Codable, Equatable, Sendable {
     }
 }
 
+/// Semantic category explaining a `ShareProbeResult` verdict without falsely persisting `.invalid`.
+public enum ShareProbeReasonKind: Int, Codable, Equatable, Sendable {
+    case none = 0
+    case invalidShare = 1
+    case passcodeWrong = 2
+    case passcodeRequired = 3
+    case temporarilyUnavailable = 4
+    case loginRequired = 5
+}
+
+/// Account record health state stored alongside each account profile.
+public enum AccountHealthState: Int, Codable, Equatable, Sendable {
+    case active = 0
+    case expired = 1
+    case unreadable = 2
+}
+
 /// Tri-state result of probing whether a share link is still alive.
 public enum ShareProbeStatus: Int, Codable, Sendable {
     case unknown = 0
@@ -209,10 +243,16 @@ public enum ShareProbeStatus: Int, Codable, Sendable {
 public struct ShareProbeResult: Codable, Equatable, Sendable {
     public var status: ShareProbeStatus
     public var reason: String
+    public var reasonKind: ShareProbeReasonKind
 
-    public init(status: ShareProbeStatus = .unknown, reason: String = "") {
+    public init(
+        status: ShareProbeStatus = .unknown,
+        reason: String = "",
+        reasonKind: ShareProbeReasonKind = .none
+    ) {
         self.status = status
         self.reason = reason
+        self.reasonKind = reasonKind
     }
 
     public var isAlive: Bool { status == .alive }
@@ -230,6 +270,14 @@ public struct DownloadLink: Codable, Equatable, Sendable {
     public var sha256: String?
     /// Temporary transferred file/folder ID in own drive (must only be cleaned AFTER download terminates).
     public var storedId: String?
+    /// Actual file ID inside a temporary transferred folder (e.g. Aliyun `storedId = folderId`, `storedFileId = fileId`).
+    public var storedFileId: String?
+    /// True when `storedId` refers to a temporary folder rather than a single file.
+    public var storedIdIsFolder: Bool
+    /// Existing `/GeZi` file ID reused across resume/retry (must NOT be deleted prematurely).
+    public var reusedStoredId: String?
+    /// Parsed Unix expiry timestamp (seconds) for the direct download URL, or 0 if unknown.
+    public var urlExpiresUnix: Int64
 
     public init(
         fid: String = "",
@@ -239,7 +287,11 @@ public struct DownloadLink: Codable, Equatable, Sendable {
         md5: String? = nil,
         sha1: String? = nil,
         sha256: String? = nil,
-        storedId: String? = nil
+        storedId: String? = nil,
+        storedFileId: String? = nil,
+        storedIdIsFolder: Bool = false,
+        reusedStoredId: String? = nil,
+        urlExpiresUnix: Int64 = 0
     ) {
         self.fid = fid
         self.downloadUrl = downloadUrl
@@ -249,7 +301,24 @@ public struct DownloadLink: Codable, Equatable, Sendable {
         self.sha1 = sha1
         self.sha256 = sha256
         self.storedId = storedId
+        self.storedFileId = storedFileId
+        self.storedIdIsFolder = storedIdIsFolder
+        self.reusedStoredId = reusedStoredId
+        self.urlExpiresUnix = urlExpiresUnix
     }
+}
+
+/// Dedicated error raised when a share requires a passcode or the supplied passcode is wrong.
+public struct PasscodeRequiredError: LocalizedError, Sendable {
+    public let message: String
+    public let isWrongPasscode: Bool
+
+    public init(_ message: String, isWrongPasscode: Bool = false) {
+        self.message = message
+        self.isWrongPasscode = isWrongPasscode
+    }
+
+    public var errorDescription: String? { message }
 }
 
 /// Structured error raised by cloud drive providers.
