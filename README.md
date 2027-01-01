@@ -1,4 +1,4 @@
-# 鸽子下载 for macOS Faster（GeZi-downloader-macOS-faster）
+# 鸽子下载 for macOS（GeZi-downloader-macOS-faster）
 
 > **原生 macOS 四网盘满速下载器（v2.5.1 引擎升级版）** —— 夸克 / UC / 阿里云盘 / 迅雷云盘。
 > 基于 [sumomoshinqi/GeZi-downloader-macOS](https://github.com/sumomoshinqi/GeZi-downloader-macOS)（v2.4.4 原生 Swift 移植版）演进，完整迁移原版 Windows [huaotem-bot/GeZi-downloader](https://github.com/huaotem-bot/GeZi-downloader) **v2.4.5 → v2.5.1** 的新一代下载引擎、多网盘协议修复与核心界面体验；保持 **100% 原生 Swift（SwiftUI + AppKit + Network.framework + WebKit + Vision + CryptoKit）** 架构，**零外部第三方代码依赖**。
